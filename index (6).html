@@ -1,0 +1,796 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nueva Web — Buscar películas y series</title>
+<style>
+  :root{
+    color-scheme: dark;
+    --bg:#0f1216; --panel:#161c24; --panel2:#1c242f; --border:#2a323d;
+    --text:#e6edf3; --muted:#8b949e; --accent:#5b9dff; --green:#3fb950; --red:#f85149; --yellow:#d29922;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+  body.lights header, body.lights footer, body.lights #landing, body.lights #results {opacity:.15}
+  body.lights .dimmer{opacity:1}
+  .dimmer{position:fixed;inset:0;background:rgba(0,0,0,.88);opacity:0;pointer-events:none;transition:opacity .2s;z-index:5}
+  body.lights .playerwrap{position:relative;z-index:6}
+  header{position:sticky;top:0;z-index:10;background:linear-gradient(180deg,#171d26,#12171e);border-bottom:1px solid var(--border);padding:16px 20px 14px}
+  .headrow{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+  .logo{font-size:19px;font-weight:750;white-space:nowrap}
+  .logo span{color:var(--accent)}
+  #searchForm{display:flex;gap:8px;flex:1 1 340px;max-width:640px}
+  #searchInput{flex:1;background:#0e1314;background:#0e131a;color:var(--text);border:1px solid var(--border);border-radius:9px;padding:10px 12px;font:inherit;font-size:15px;outline:none;min-width:0}
+  #searchInput:focus{border-color:var(--accent);box-shadow:0 0 0 2px rgba(91,157,255,.18)}
+  .btn{appearance:none;border:1px solid var(--border);background:var(--panel2);color:var(--text);border-radius:8px;padding:9px 14px;font:inherit;font-size:13.5px;font-weight:650;cursor:pointer;white-space:nowrap}
+  .btn:hover{background:#27313d}
+  .btn:disabled{opacity:.5;cursor:default}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#06101f}
+  .btn.primary:hover{background:#74acff}
+  .btn.small{padding:5px 10px;font-size:12px;border-radius:7px}
+  #liveStatus{font-size:12px;color:var(--muted);white-space:nowrap}
+  #liveStatus.on{color:#7ee787}
+  main{max-width:1180px;margin:0 auto;padding:22px 20px 40px;position:relative;z-index:1}
+  .notice{border:1px solid rgba(210,153,34,.5);background:rgba(210,153,34,.1);border-radius:10px;padding:14px 16px;color:#f0d9a0;margin-bottom:18px;font-size:14px}
+  .notice code{background:#1f2731;border:1px solid #2c3540;border-radius:4px;padding:0 5px;color:#b7c6d8;font-size:12.5px}
+  .hero{text-align:center;padding:48px 16px 10px}
+  .hero h1{font-size:30px;margin:0 0 8px}
+  .hero p{color:var(--muted);max-width:560px;margin:0 auto}
+  .suggest{margin-top:20px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  .suggest .btn{border-radius:999px}
+  h3.section-title{font-size:17px;margin:26px 0 12px;border-bottom:1px solid var(--border);padding-bottom:8px}
+  h3.section-title:first-of-type{margin-top:6px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:16px}
+  .tile{background:var(--panel);border:1px solid var(--border);border-radius:11px;overflow:hidden;cursor:pointer;transition:transform .12s,border-color .12s}
+  .tile:hover{transform:translateY(-3px);border-color:#3a4552}
+  .tile img.poster{width:100%;aspect-ratio:130/190;object-fit:cover;display:block;background:#0b0f14}
+  .tile .meta{padding:9px 10px 11px}
+  .tile .title{font-size:13px;font-weight:650;line-height:1.35;min-height:34px}
+  .ratingpod{display:flex;justify-content:space-between;align-items:center;margin-top:6px}
+  .flags{display:flex;gap:4px}
+  .flag{font-size:9.5px;font-weight:800;padding:1px 5px;border-radius:4px;background:#232b35;color:#a9b6c6}
+  .flag.ESP{background:rgba(248,81,73,.22);color:#ffb4af}
+  .flag.LAT{background:rgba(210,153,34,.22);color:#e7b64a}
+  .flag.ESPSUB{background:rgba(91,157,255,.2);color:#82b5ff}
+  .flag.ENG,.flag.ENGSUB{background:rgba(63,185,80,.18);color:#7ee787}
+  .rating{font-weight:750;color:#e7b64a;font-size:13px}
+  .verbtn{margin-top:8px;width:100%}
+  .empty{color:var(--muted);border:1px dashed var(--border);border-radius:12px;padding:26px;text-align:center;margin-top:10px}
+  /* ficha */
+  .backbtn{margin-bottom:14px}
+  .summary{display:grid;grid-template-columns:200px 1fr;gap:20px}
+  @media (max-width:760px){.summary{grid-template-columns:1fr}}
+  .summary img.poster{width:100%;border-radius:12px;border:1px solid var(--border);display:block}
+  .summary h2{margin:2px 0 4px;font-size:25px;line-height:1.25}
+  .subtitle{color:#9fb0c3;font-size:15px;margin:0 0 10px}
+  .kv{display:grid;grid-template-columns:110px 1fr;gap:3px 12px;font-size:13.5px;margin:12px 0}
+  .kv dt{color:var(--muted)}
+  .kv dd{margin:0;color:#d8e2ee}
+  .desc{color:#c9d3de;max-width:72ch}
+  .extlinks{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:14px 0}
+  .tabs{display:flex;gap:6px;border-bottom:1px solid var(--border);margin:20px 0 12px;flex-wrap:wrap}
+  .tab{appearance:none;border:1px solid transparent;border-bottom:none;background:transparent;color:var(--muted);padding:9px 16px;font:inherit;font-weight:650;font-size:14px;cursor:pointer;border-radius:8px 8px 0 0}
+  .tab:hover{color:var(--text)}
+  .tab.active{color:var(--text);background:var(--panel);border-color:var(--border)}
+  .langbar{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 14px}
+  .langbtn{appearance:none;border:1px solid var(--border);background:var(--panel2);color:var(--text);border-radius:999px;padding:6px 12px;font:inherit;font-size:12.5px;font-weight:650;cursor:pointer}
+  .langbtn .n{background:#2a323d;border-radius:999px;padding:0 6px;margin-left:5px;font-size:11px}
+  .langbtn.active{background:var(--accent);border-color:var(--accent);color:#06101f}
+  .langbtn.active .n{background:rgba(6,16,31,.25)}
+  .selector{display:flex;align-items:center;gap:12px;border:1px solid var(--border);background:var(--panel);border-radius:10px;padding:10px 12px;margin-bottom:8px;cursor:pointer}
+  .selector:hover{border-color:#3a4552}
+  .selector.active{border-color:var(--accent);background:#1a2636}
+  .selector .flagimg{width:26px;height:auto;border-radius:3px;flex:0 0 auto}
+  .selector .info{flex:1;min-width:0;font-size:13.5px}
+  .selector .info b.k{color:#9fb0c3;font-weight:600}
+  .selector .srv{font-family:Consolas,monospace;font-size:12.5px}
+  .selector .actions{display:flex;gap:6px;flex:0 0 auto}
+  .iconbtn{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:7px;border:1px solid var(--border);background:var(--panel2);color:var(--text);text-decoration:none;font-size:14px;cursor:pointer}
+  .iconbtn:hover{background:#27313d}
+  .playerwrap{background:#000;border:1px solid var(--border);border-radius:12px;overflow:hidden;margin:10px 0 14px}
+  .playerwrap iframe{width:100%;display:block;border:0}
+  .playerempty{padding:24px;color:var(--muted);text-align:center}
+  .reportbox{border:1px solid var(--border);background:var(--panel);border-radius:10px;padding:12px;margin:10px 0 14px}
+  .reportbox textarea{width:100%;min-height:64px;background:#0e131a;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px;font:inherit;font-size:14px}
+  .seasonbtns{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+  .eprow{display:flex;align-items:center;gap:12px;border:1px solid var(--border);background:var(--panel);border-radius:10px;padding:8px 12px;margin-bottom:8px;cursor:pointer}
+  .eprow:hover{border-color:#3a4552}
+  .eprow img{width:52px;height:74px;object-fit:cover;border-radius:6px;background:#0b0f14}
+  .eprow .t{font-weight:650;font-size:14px}
+  .eprow .s{color:var(--muted);font-size:12.5px}
+  .recrow{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:12px}
+  .rec{cursor:pointer;text-align:center}
+  .rec img{width:100%;aspect-ratio:76/114;object-fit:cover;border-radius:8px;border:1px solid var(--border);display:block;background:#0b0f14}
+  .rec .t{font-size:11.5px;color:#c9d3de;margin-top:5px;line-height:1.3}
+  footer{border-top:1px solid var(--border);color:var(--muted);font-size:12.5px;padding:16px 20px;text-align:center}
+  .hidden{display:none!important}
+  .muted{color:var(--muted)}
+  .navtabs{display:flex;gap:6px;margin-top:12px;flex-wrap:wrap;align-items:center}
+  .navbtn{appearance:none;border:1px solid var(--border);background:var(--panel2);color:var(--text);border-radius:999px;padding:7px 16px;font:inherit;font-size:13.5px;font-weight:700;cursor:pointer}
+  .navbtn:hover{background:#27313d}
+  .navbtn.active{background:var(--accent);border-color:var(--accent);color:#06101f}
+  .subnav{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+  .badge{font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:999px;background:#232b35;color:#a9b6c6;white-space:nowrap}
+  .badge.direct{background:rgba(63,185,80,.2);color:#7ee787}
+  .badge.captcha{background:rgba(210,153,34,.22);color:#e7b64a}
+  #playerNote{font-size:12.5px;color:var(--muted);margin:6px 2px 0;min-height:18px}
+  #playerNote.warn{color:#e7b64a}
+  #sectionMoreWrap{text-align:center;margin-top:22px}
+</style>
+</head>
+<body>
+<div class="dimmer" id="dimmer"></div>
+
+<header>
+  <div class="headrow">
+    <div class="logo">Nueva<span>Web</span></div>
+    <form id="searchForm" role="search">
+      <input id="searchInput" type="search" placeholder="Buscar películas y series…" autocomplete="off">
+      <button id="searchBtn" class="btn primary" type="submit">Buscar</button>
+    </form>
+    <span id="liveStatus">comprobando servidor…</span>
+  </div>
+  <nav class="navtabs" aria-label="Secciones">
+    <button class="navbtn active" data-nav="inicio" type="button">Inicio</button>
+    <button class="navbtn" data-nav="peliculas" type="button">Películas</button>
+    <button class="navbtn" data-nav="series" type="button">Series</button>
+    <span id="scopeLabel" class="muted" style="font-size:12.5px"></span>
+  </nav>
+  <div id="pelisSub" class="subnav hidden">
+    <button class="btn small subbtn active" data-listing="peliculas" type="button">Todas</button>
+    <button class="btn small subbtn" data-listing="peliculas-estreno" type="button">Estreno</button>
+    <button class="btn small subbtn" data-listing="peliculas-actualizadas" type="button">Actualizadas</button>
+  </div>
+</header>
+
+<main>
+  <div id="serverNotice" class="notice hidden">
+    <b>Esta página necesita el servidor en vivo.</b> Ábrela sirviéndola con Node (si la abres como
+    <code>file://</code>, PowVideo responde <b>403 Forbidden</b> porque no se envía Referer):
+    <br><code>$env:HDFULL_USER="…"; $env:HDFULL_PASSWORD="…"; node server.mjs</code> y entra en <code>http://127.0.0.1:8080</code>.
+  </div>
+
+  <!-- Portada: solo buscador (sin catálogo precargado) -->
+  <section id="landing">
+    <div class="hero">
+      <h1>¿Qué quieres ver?</h1>
+      <p>Busca como en la web original: escribe el título y pulsa Buscar. Los resultados y los vídeos se obtienen en vivo de HDFull.</p>
+      <div class="suggest">
+        <button class="btn suggest-btn" data-q="Greyhound">Greyhound</button>
+        <button class="btn suggest-btn" data-q="La que se avecina">La que se avecina</button>
+        <button class="btn suggest-btn" data-q="Dune">Dune</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Apartado (Películas / Series, como en la web original) -->
+  <section id="sectionView" class="hidden">
+    <h3 class="section-title" id="sectionTitle"></h3>
+    <div id="sectionGrid" class="grid"></div>
+    <div id="sectionEmpty" class="empty hidden">Sin resultados en este apartado.</div>
+    <div id="sectionMoreWrap"><button class="btn" id="sectionMore" type="button">Ver más</button></div>
+  </section>
+
+  <!-- Resultados (mismo formato que la búsqueda original) -->
+  <section id="results" class="hidden">
+    <div id="resultsHead"></div>
+    <div id="resultsBody"></div>
+  </section>
+
+  <!-- Ficha -->
+  <section id="detail" class="hidden">
+    <button id="backBtn" class="btn backbtn">← Volver a los resultados</button>
+    <div class="summary">
+      <img id="dPoster" class="poster" alt="">
+      <div>
+        <h2 id="dTitle"></h2>
+        <p id="dSubtitle" class="subtitle"></p>
+        <dl class="kv" id="dKv"></dl>
+        <p id="dDesc" class="desc"></p>
+        <div class="extlinks" id="dExtLinks"></div>
+      </div>
+    </div>
+
+    <div id="seasonsBox" class="hidden">
+      <h3 class="section-title">Temporadas</h3>
+      <div id="seasonBtns" class="seasonbtns"></div>
+      <div id="episodeList"></div>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button class="tab" data-tab="trailer" id="tabTrailer">Trailer</button>
+      <button class="tab" data-tab="embeds" id="tabEmbeds">Online</button>
+      <button class="tab" data-tab="links" id="tabLinks">Descargas</button>
+      <button class="btn small" id="lightsBtn" type="button" style="margin-left:auto">Lights Off</button>
+    </div>
+
+    <div id="langBar" class="langbar"></div>
+    <div id="linkList"></div>
+
+    <div class="playerwrap" id="playerWrap">
+      <div class="playerempty" id="playerEmpty">Elige un servidor de la lista para verlo aquí.</div>
+      <iframe id="player" class="hidden" title="Reproductor" scrolling="no" referrerpolicy="unsafe-url" sandbox="allow-scripts allow-same-origin allow-forms allow-presentation" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen></iframe>
+      <video id="playerVideo" class="hidden" controls playsinline preload="metadata" style="width:100%;background:#000"></video>
+    </div>
+    <p id="playerNote"></p>
+
+    <div id="reportBox" class="reportbox hidden">
+      <p style="margin:0 0 8px"><b>Reportar este enlace</b> <span class="muted" id="reportMeta"></span></p>
+      <textarea id="reportText" placeholder="Explica el problema en pocas palabras (ej. no carga, se corta, idioma incorrecto…)"></textarea>
+      <div style="margin-top:8px;display:flex;gap:8px">
+        <button class="btn primary small" id="reportSend">Enviar reporte</button>
+        <button class="btn small" id="reportCancel">Cancelar</button>
+      </div>
+      <p class="muted" id="reportMsg" style="margin:8px 0 0"></p>
+    </div>
+
+    <div id="recBox" class="hidden">
+      <h3 class="section-title" id="recTitle">También te recomendamos</h3>
+      <div id="recRow" class="recrow"></div>
+    </div>
+  </section>
+</main>
+
+<footer>Los resultados, fichas y vídeos se obtienen en vivo de HDFull (sin catálogo precargado). Sirve la página con <code>node server.mjs</code>.</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const searchForm = $("searchForm"), searchInput = $("searchInput"), searchBtn = $("searchBtn");
+const landingEl = $("landing"), resultsEl = $("results"), detailEl = $("detail"), sectionEl = $("sectionView");
+const liveStatusEl = $("liveStatus"), serverNoticeEl = $("serverNotice");
+
+let liveAvailable = false;
+let currentDetail = null;      // respuesta de /api/detail
+let currentTab = "embeds";     // trailer | embeds | links
+let currentLang = "ALL";
+let pendingReport = null;      // {type,id,label}
+let lastQuery = "";
+let scope = "all";             // all | movie | serie (apartado elegido)
+let lastView = "landing";      // vista a la que volver desde la ficha
+let sectionState = { key: "peliculas", page: 1, items: [] };
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function showView(name) {
+  landingEl.classList.toggle("hidden", name !== "landing");
+  resultsEl.classList.toggle("hidden", name !== "results");
+  sectionEl.classList.toggle("hidden", name !== "section");
+  detailEl.classList.toggle("hidden", name !== "detail");
+  if (name !== "detail") lastView = name;
+  if (name !== "detail") {
+    document.body.classList.remove("lights");
+    $("player").removeAttribute("src");
+  }
+  window.scrollTo({ top: 0 });
+}
+
+function setScope(next, label) {
+  scope = next;
+  document.querySelectorAll("[data-nav]").forEach((b) => b.classList.toggle("active", b.dataset.nav === (next === "movie" ? "peliculas" : next === "serie" ? "series" : "inicio")));
+  $("pelisSub").classList.toggle("hidden", next !== "movie");
+  $("scopeLabel").textContent = label ? "Apartado: " + label + " (la búsqueda se limita a él)" : "";
+}
+
+// ---------------------------------------------------------------------------
+// Apartados Películas / Series (listados en vivo de la web original)
+// ---------------------------------------------------------------------------
+async function loadListing(sectionKey, page = 1, append = false) {
+  if (!append) { sectionState = { key: sectionKey, page: 1, items: [] }; }
+  showView("section");
+  if (!liveAvailable) await detectLive();
+  const grid = $("sectionGrid");
+  if (!append) { $("sectionTitle").textContent = "Cargando…"; grid.innerHTML = ""; }
+  try {
+    const res = await fetch("/api/listing?section=" + encodeURIComponent(sectionKey) + "&page=" + page);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    sectionState.page = data.page;
+    sectionState.items = append ? sectionState.items.concat(data.items || []) : (data.items || []);
+    $("sectionTitle").textContent = data.title || sectionKey;
+    grid.innerHTML = sectionState.items.map(tileHtml).join("");
+    $("sectionEmpty").classList.toggle("hidden", sectionState.items.length > 0);
+    $("sectionMore").classList.toggle("hidden", !data.hasNext);
+    $("sectionMore").disabled = false;
+  } catch (e) {
+    $("sectionTitle").textContent = "Apartado";
+    if (!append) grid.innerHTML = `<div class="empty">No se pudo cargar el apartado: ${esc(e.message)} (¿servidor en marcha?)</div>`;
+    $("sectionMore").classList.add("hidden");
+  }
+}
+$("sectionMore").addEventListener("click", () => {
+  $("sectionMore").disabled = true;
+  loadListing(sectionState.key, sectionState.page + 1, true);
+});
+document.querySelectorAll("[data-nav]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const nav = btn.dataset.nav;
+    if (nav === "peliculas") { setScope("movie", "Películas"); loadListing("peliculas", 1); }
+    else if (nav === "series") { setScope("serie", "Series"); loadListing("series", 1); }
+    else { setScope("all"); showView("landing"); }
+  });
+});
+document.querySelectorAll(".subbtn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".subbtn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    loadListing(btn.dataset.listing, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Estado del servidor
+// ---------------------------------------------------------------------------
+async function detectLive() {
+  if (!location.protocol.startsWith("http")) {
+    liveStatusEl.textContent = "sin servidor (file:// → PowVideo 403)";
+    serverNoticeEl.classList.remove("hidden");
+    return;
+  }
+  try {
+    const res = await fetch("/api/status");
+    if (!res.ok) throw new Error("status " + res.status);
+    const data = await res.json();
+    liveAvailable = true;
+    liveStatusEl.textContent = data.loggedIn ? "● en vivo" : (data.configured ? "● servidor ok (iniciando sesión…)" : "● servidor sin credenciales HDFULL_*");
+    liveStatusEl.classList.add("on");
+    serverNoticeEl.classList.add("hidden");
+  } catch (_) {
+    liveStatusEl.textContent = "sin servidor";
+    serverNoticeEl.classList.remove("hidden");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Búsqueda (igual que la original: POST /buscar vía /api/search)
+// ---------------------------------------------------------------------------
+function tileHtml(item) {
+  const flags = (item.languages || []).map((l) => `<span class="flag ${esc(l)}" title="${esc(l)}">${esc(l === "ESPSUB" ? "SUB" : l)}</span>`).join("");
+  const rating = item.rating ? `<span class="rating" title="Nota">★ ${esc(item.rating)}</span>` : "";
+  return `<article class="tile" data-path="${esc(item.path)}" tabindex="0" role="button" aria-label="${esc(item.title)}">
+    <img class="poster" src="${esc(item.poster)}" alt="${esc(item.title)}" loading="lazy">
+    <div class="meta">
+      <div class="title">${esc(item.title)}</div>
+      <div class="ratingpod"><span class="flags">${flags}</span>${rating}</div>
+      <button class="btn primary small verbtn" type="button">Ver</button>
+    </div>
+  </article>`;
+}
+
+function renderResults(data) {
+  const scopeLabel = scope === "movie" ? " en películas" : scope === "serie" ? " en series" : "";
+  $("resultsHead").innerHTML = `<h3 class="section-title">Resultados${scopeLabel} para: "${esc(data.query)}"</h3>`;
+  const body = $("resultsBody");
+  const sections = (data.sections || []).filter((s) => scope === "all" || s.kind === scope || s.kind === "all");
+  if (!sections.length) {
+    body.innerHTML = `<div class="empty">Sin resultados${scopeLabel} para "${esc(data.query)}". Prueba con otro título${scope !== "all" ? " o cambia de apartado arriba" : ""}.</div>`;
+    return;
+  }
+  body.innerHTML = sections.map((section) => `
+    <h3 class="section-title">${esc(section.heading)}</h3>
+    <div class="grid">${section.items.map(tileHtml).join("")}</div>
+  `).join("");
+}
+
+async function runSearch(query) {
+  query = String(query || "").trim();
+  if (query.length < 2) return;
+  lastQuery = query;
+  if (!liveAvailable) {
+    // reintentar por si el servidor se levantó después
+    await detectLive();
+    if (!liveAvailable) return;
+  }
+  searchBtn.disabled = true;
+  searchBtn.textContent = "Buscando…";
+  showView("results");
+  $("resultsHead").innerHTML = `<h3 class="section-title">Resultados para: "${esc(query)}"</h3>`;
+  $("resultsBody").innerHTML = `<div class="empty">Buscando en HDFull…</div>`;
+  try {
+    const res = await fetch("/api/search?q=" + encodeURIComponent(query));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    renderResults(data);
+  } catch (e) {
+    $("resultsBody").innerHTML = `<div class="empty">No se pudo buscar (${esc(e.message)}). Revisa que <code>server.mjs</code> esté en marcha.</div>`;
+  } finally {
+    searchBtn.disabled = false;
+    searchBtn.textContent = "Buscar";
+  }
+}
+
+searchForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  runSearch(searchInput.value);
+});
+document.querySelectorAll(".suggest-btn").forEach((btn) => {
+  btn.addEventListener("click", () => { setScope("all"); searchInput.value = btn.dataset.q; runSearch(btn.dataset.q); });
+});
+// Las tarjetas valen tanto en resultados como en los apartados
+document.addEventListener("click", (event) => {
+  const tile = event.target.closest(".tile");
+  if (tile && !detailEl.contains(tile)) openDetail(tile.dataset.path);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  const tile = event.target.closest(".tile");
+  if (tile && !detailEl.contains(tile)) openDetail(tile.dataset.path);
+});
+
+// ---------------------------------------------------------------------------
+// Ficha (igual que la original: resumen + Trailer / Online / Descargas)
+// ---------------------------------------------------------------------------
+async function openDetail(path) {
+  showView("detail");
+  currentDetail = null;
+  $("dTitle").textContent = "Cargando ficha…";
+  $("dDesc").textContent = "";
+  $("linkList").innerHTML = `<div class="empty">Cargando…</div>`;
+  try {
+    const res = await fetch("/api/detail?path=" + encodeURIComponent(path));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    currentDetail = data;
+    renderDetail();
+  } catch (e) {
+    $("dTitle").textContent = "No se pudo cargar la ficha";
+    $("linkList").innerHTML = `<div class="empty">${esc(e.message)} — ¿está en marcha <code>node server.mjs</code>?</div>`;
+  }
+}
+
+function kvRows(d) {
+  const rows = [];
+  if (d.year) rows.push(["Año", String(d.year)]);
+  if (d.imdbRating) rows.push(["IMDB Rating", String(d.imdbRating) + (d.imdbId ? ` <a class="originlink" target="_blank" href="https://www.imdb.com/title/${esc(d.imdbId)}">↗</a>` : "")]);
+  if (d.genres && d.genres.length) rows.push(["Género", d.genres.map(esc).join(", ")]);
+  if (d.directors && d.directors.length) rows.push(["Director", d.directors.map(esc).join(", ")]);
+  if (d.status) rows.push(["Estado", esc(d.status)]);
+  if (d.actors && d.actors.length) rows.push(["Elenco", d.actors.map(esc).join(", ")]);
+  return rows.map(([k, v]) => `<dt>${esc(k)}:</dt><dd>${v}</dd>`).join("");
+}
+
+function renderDetail() {
+  const d = currentDetail;
+  document.title = d.title + " — Nueva Web";
+  $("dTitle").textContent = d.title;
+  $("dSubtitle").textContent = d.subtitle || "";
+  $("dPoster").src = d.poster || "";
+  $("dPoster").alt = d.title;
+  $("dKv").innerHTML = kvRows(d);
+  $("dDesc").textContent = d.description || "";
+
+  // Enlaces externos (como la fila superior de la original)
+  const ext = [];
+  if (d.imdbId) ext.push(`<a class="btn small" target="_blank" href="https://imdb.com/title/${esc(d.imdbId)}">IMDb ↗</a>`);
+  if (d.prevEpisode) ext.push(`<a class="btn small" href="#" data-nav-ep="${esc(d.prevEpisode)}">« Previo</a>`);
+  if (d.kind === "episode") ext.push(`<a class="btn small" href="#" data-nav-series="1">Lista de episodios</a>`);
+  if (d.nextEpisode) ext.push(`<a class="btn small" href="#" data-nav-ep="${esc(d.nextEpisode)}">Siguiente »</a>`);
+  ext.push(`<a class="btn small" target="_blank" href="https://hdfull.love${esc(d.path)}">Ver en HDFull ↗</a>`);
+  $("dExtLinks").innerHTML = ext.join("");
+  $("dExtLinks").querySelectorAll("[data-nav-ep]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); openDetail(a.dataset.navEp); }));
+  const seriesBtn = $("dExtLinks").querySelector("[data-nav-series]");
+  if (seriesBtn) seriesBtn.addEventListener("click", (e) => { e.preventDefault(); const perma = d.ids?.perma || d.path.split("/")[2]; openDetail("/serie/" + perma); });
+
+  // Temporadas (solo en fichas de serie)
+  const seasonsBox = $("seasonsBox");
+  if (d.kind === "serie" && d.seasons && d.seasons.length) {
+    seasonsBox.classList.remove("hidden");
+    $("seasonBtns").innerHTML = d.seasons.map((s) => `<button class="btn small season-btn" data-season="${s.season}" data-label="${esc(s.label)}">${esc(s.label === "Especiales" ? "Especiales" : "T" + s.season)}</button>`).join("");
+    $("seasonBtns").querySelectorAll(".season-btn").forEach((b) => b.addEventListener("click", () => loadSeason(d, Number(b.dataset.season))));
+    const latest = d.seasons.filter((s) => s.season >= 1).pop();
+    if (latest) loadSeason(d, latest.season);
+  } else {
+    seasonsBox.classList.add("hidden");
+    $("episodeList").innerHTML = "";
+  }
+
+  // Pestaña inicial: como la original (embeds si hay enlaces; si no, trailer)
+  const hasStreams = (d.links || []).some((l) => l.type === "s");
+  const hasDownloads = (d.links || []).some((l) => l.type === "d");
+  $("tabTrailer").classList.toggle("hidden", !d.trailerEmbed);
+  $("tabEmbeds").classList.toggle("hidden", !hasStreams);
+  $("tabLinks").classList.toggle("hidden", !hasDownloads);
+  currentTab = hasStreams ? "embeds" : (d.trailerEmbed ? "trailer" : "links");
+  currentLang = localStorage.getItem("embed-lang-pref") || "ALL";
+  const counts = d.counts[currentTab === "links" ? "d" : "s"] || {};
+  if (currentLang !== "ALL" && !counts[currentLang]) currentLang = "ALL";
+  renderTab();
+  renderRecommendations(d);
+}
+
+async function loadSeason(detail, season) {
+  const showId = detail.ids && detail.ids.showId;
+  const listEl = $("episodeList");
+  if (!showId) { listEl.innerHTML = `<div class="empty">No se conoce el id de la serie.</div>`; return; }
+  listEl.innerHTML = `<div class="empty">Cargando temporada ${esc(season)}…</div>`;
+  try {
+    const res = await fetch("/api/episodes?show=" + encodeURIComponent(showId) + "&season=" + encodeURIComponent(season) + "&action=season");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    const eps = data.episodes || [];
+    if (!eps.length) { listEl.innerHTML = `<div class="empty">Esta temporada aún no tiene episodios listados.</div>`; return; }
+    const perma = detail.ids.perma || detail.path.split("/")[2];
+    listEl.innerHTML = eps.map((e) => {
+      const epPath = "/serie/" + perma + "/temporada-" + e.season + "/episodio-" + e.episode;
+      const thumb = e.thumbnail ? "https://hdfullcdn.cc/tthumb/130x190/" + e.thumbnail : "";
+      const titleEs = (e.title && (e.title.es || e.title.en)) || ("Episodio " + e.episode);
+      return `<div class="eprow" data-path="${esc(epPath)}" tabindex="0" role="button">
+        <img src="${esc(thumb)}" alt="" loading="lazy">
+        <div><div class="t">${esc(e.season)}x${esc(e.episode)} — ${esc(titleEs)}</div>
+        <div class="s">${esc((e.languages || []).join(", "))}${e.date_aired ? " · " + esc(e.date_aired) : ""}</div></div>
+      </div>`;
+    }).join("");
+    listEl.querySelectorAll(".eprow").forEach((row) => {
+      row.addEventListener("click", () => openDetail(row.dataset.path));
+      row.addEventListener("keydown", (ev) => { if (ev.key === "Enter") openDetail(row.dataset.path); });
+    });
+  } catch (e) {
+    listEl.innerHTML = `<div class="empty">No se pudo cargar la temporada: ${esc(e.message)}</div>`;
+  }
+}
+
+function renderRecommendations(d) {
+  const box = $("recBox");
+  if (!d.recommendations || !d.recommendations.length) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  const name = d.kind === "movie" ? (d.title || "") : (d.title || "");
+  $("recTitle").textContent = name ? ("Si te gustó " + name + ", también te recomendamos…") : "También te recomendamos";
+  $("recRow").innerHTML = d.recommendations.map((r) => `
+    <div class="rec" data-path="${esc(r.path)}" tabindex="0" role="button" aria-label="${esc(r.title)}">
+      <img src="${esc(r.poster)}" alt="${esc(r.title)}" loading="lazy">
+      <div class="t">${esc(r.title)}</div>
+    </div>`).join("");
+  $("recRow").querySelectorAll(".rec").forEach((el) => {
+    el.addEventListener("click", () => openDetail(el.dataset.path));
+    el.addEventListener("keydown", (ev) => { if (ev.key === "Enter") openDetail(el.dataset.path); });
+  });
+}
+
+// Servidores sin captcha primero (reproducen al pulsar play), luego por
+// proveedor y calidad. PowVideo/Streamplay piden el «No soy un robot» de
+// Google (lo verifica su servidor; no se puede quitar desde fuera).
+const PROVIDER_PRIORITY = { "vidmoly.me": 0, "streamtape.com": 1, "mixdrop.bz": 2, "vidoza.net": 3, "upstream.to": 4, "cloudvideo.tv": 5, "gamovideo.com": 6, "waaw.tv": 7, "powvideo.org": 8, "streamplay.to": 9 };
+function sortedStreamLinks(links) {
+  const qRank = (q) => ({ hd1080: 0, hd720: 1, rhdtv: 2, hdtv: 3 }[q] ?? 4);
+  return links.slice().sort((a, b) =>
+    (a.requiresCaptcha === b.requiresCaptcha ? 0 : a.requiresCaptcha ? 1 : -1) ||
+    ((PROVIDER_PRIORITY[a.providerName] ?? 5) - (PROVIDER_PRIORITY[b.providerName] ?? 5)) ||
+    (qRank(a.quality) - qRank(b.quality)));
+}
+
+function renderTab() {
+  const d = currentDetail;
+  if (!d) return;
+  document.querySelectorAll(".tab[data-tab]").forEach((t) => t.classList.toggle("active", t.dataset.tab === currentTab));
+  resetPlayer();
+  hideReport();
+  if (currentTab === "trailer") { renderTrailer(d); return; }
+  const typeKey = currentTab === "links" ? "d" : "s";
+  const counts = d.counts[typeKey] || { ALL: 0 };
+  if (currentLang !== "ALL" && !counts[currentLang]) currentLang = "ALL";
+  renderLangBar(counts);
+  const filtered = (d.links || []).filter((l) => l.type === typeKey && (currentLang === "ALL" || l.lang === currentLang));
+  const links = typeKey === "s" ? sortedStreamLinks(filtered) : filtered;
+  renderLinkList(links, typeKey);
+  // Marcar y reproducir el primero del filtro (directo si lo hay)
+  if (typeKey === "s" && links.length) selectLink(links[0], true);
+}
+
+function renderLangBar(counts) {
+  const bar = $("langBar");
+  const entries = Object.keys(counts).filter((k) => k !== "ALL");
+  const order = ["ESP", "LAT", "ESPSUB", "ENG", "ENGSUB"];
+  entries.sort((a, b) => (order.indexOf(a) < 0 ? 99 : order.indexOf(a)) - (order.indexOf(b) < 0 ? 99 : order.indexOf(b)));
+  const labelOf = (code) => (["ESP", "LAT", "ESPSUB", "ENG", "ENGSUB"].includes(code) ? code : code);
+  const items = [{ code: "ALL", label: "Todos", n: counts.ALL || 0 }, ...entries.map((code) => ({ code, label: labelOf(code), n: counts[code] }))];
+  bar.innerHTML = items.map((it) => `<button class="btn langbtn${it.code === currentLang ? " active" : ""}" data-lang="${esc(it.code)}">${esc(it.label)}<span class="n">${it.n}</span></button>`).join("");
+  bar.querySelectorAll(".langbtn").forEach((b) => b.addEventListener("click", () => {
+    currentLang = b.dataset.lang;
+    try { localStorage.setItem("embed-lang-pref", currentLang); } catch (_) {}
+    renderTab();
+  }));
+}
+
+function linkRowHtml(link, typeKey) {
+  const favicon = "https://www.google.com/s2/favicons?domain=" + encodeURIComponent(link.providerName);
+  const flag = link.flag ? `<img class="flagimg" src="${esc(link.flag)}" alt="${esc(link.langLabel)}" title="${esc(link.langLabel)}">` : "";
+  const mainLabel = typeKey === "s" ? "Ver aquí" : "Abrir";
+  const extTitle = typeKey === "s" ? "Enlace externo (vía HDFull)" : "Enlace externo / descarga";
+  return `<div class="selector" data-link-id="${esc(link.id)}">
+    ${flag}
+    <div class="info">
+      <span><b class="k">Idioma:</b> ${esc(link.langLabel)}</span> ·
+      <span><b class="k">Servidor:</b> <img src="${esc(favicon)}" alt="" width="14" height="14" style="vertical-align:-2px"> <span class="srv">${esc(link.providerName)}</span></span> ·
+      <span><b class="k">Calidad:</b> ${esc(link.qualityLabel)}</span>
+      ${typeKey === "s" ? (link.requiresCaptcha ? ' <span class="badge captcha" title="Este servidor pide resolver el «No soy un robot» de Google al dar al play (lo verifica su servidor)">Captcha</span>' : ' <span class="badge direct" title="Reproduce al pulsar play, sin captcha">Directo</span>') : ""}
+    </div>
+    <div class="actions">
+      <button class="btn small primary" data-act="play">${mainLabel}</button>
+      <a class="iconbtn" data-act="ext" href="${esc(link.extUrl)}" target="_blank" title="${esc(extTitle)}">↗</a>
+      <button class="iconbtn" data-act="report" title="Reportar enlace" type="button">⚠</button>
+    </div>
+  </div>`;
+}
+
+function renderLinkList(links, typeKey) {
+  const listEl = $("linkList");
+  if (!links.length) {
+    listEl.innerHTML = `<div class="empty">${typeKey === "s" ? "No hay servidores online para este filtro." : "No hay enlaces de descarga para este filtro."}</div>`;
+    return;
+  }
+  listEl.innerHTML = links.map((l) => linkRowHtml(l, typeKey)).join("");
+  listEl.querySelectorAll(".selector").forEach((row) => {
+    const link = links.find((l) => String(l.id) === row.dataset.linkId);
+    if (!link) return;
+    row.addEventListener("click", (event) => {
+      const actEl = event.target.closest("[data-act]");
+      const act = actEl ? actEl.dataset.act : "play";
+      if (act === "ext") return; // el enlace abre solo
+      event.preventDefault();
+      if (act === "report") { showReport(link); return; }
+      if (typeKey === "s") selectLink(link, true);
+      else window.open(link.watchUrl, "_blank");
+    });
+  });
+}
+
+let hlsInstance = null;
+function stopVideo() {
+  const video = $("playerVideo");
+  try { video.pause(); } catch (_) {}
+  if (hlsInstance) { try { hlsInstance.destroy(); } catch (_) {} hlsInstance = null; }
+  video.removeAttribute("src");
+  try { video.load(); } catch (_) {}
+  video.classList.add("hidden");
+}
+
+// Reproduccion directa (sin iframe de terceros): el servidor extrae el
+// m3u8/mp4 del embed y lo reproducimos en un <video> propio. Sin popups,
+// sin captcha para los servidores "Directo". Devuelve false si no hay medio
+// directo utilizable (entonces se usa el iframe con sandbox).
+async function playDirect(link, width, height) {
+  const video = $("playerVideo");
+  const player = $("player");
+  try {
+    const res = await fetch("/api/direct?url=" + encodeURIComponent(link.embedUrl));
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (!data.src) return false;
+    player.classList.add("hidden");
+    $("playerEmpty").classList.add("hidden");
+    video.classList.remove("hidden");
+    video.style.aspectRatio = (width || 920) + "/" + (height || 360);
+    if (hlsInstance) { try { hlsInstance.destroy(); } catch (_) {} hlsInstance = null; }
+    if (data.type === "hls") {
+      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = data.src;
+      } else if (window.Hls && Hls.isSupported()) {
+        hlsInstance = new Hls({ capLevelToPlayerSize: true });
+        hlsInstance.loadSource(data.src);
+        hlsInstance.attachMedia(video);
+      } else {
+        return false;
+      }
+    } else {
+      video.src = data.src;
+    }
+    try { await video.play(); }
+    catch (_) { video.muted = true; try { await video.play(); } catch (_) {} }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function selectLink(link, autoplay) {
+  const row = document.querySelector(`.selector[data-link-id="${link.id}"]`);
+  document.querySelectorAll(".selector.active").forEach((r) => r.classList.remove("active"));
+  if (row) {
+    row.classList.add("active");
+    // El reproductor permanece fijo bajo la lista (si se insertara entre las
+    // filas, el siguiente innerHTML de la lista lo borraría del DOM).
+  }
+  if (autoplay && link.embedUrl) {
+    if (link.requiresCaptcha) {
+      playEmbed(link.embedUrl, link.width || 920, link.height || 360);
+    } else {
+      playDirect(link, link.width || 920, link.height || 360).then((ok) => {
+        if (!ok) playEmbed(link.embedUrl, link.width || 920, link.height || 360);
+      });
+    }
+  }
+  const note = $("playerNote");
+  if (link.requiresCaptcha) {
+    note.textContent = "Este servidor (" + link.providerName + ") pide su «No soy un robot» de Google al dar al play: lo verifica PowVideo en su servidor y no se puede quitar desde fuera (con token falso responde «Retry later»). Los popups publicitarios sí están bloqueados. Si hay un servidor «Directo» arriba, pulsa ese y reproducirá sin captcha.";
+    note.classList.add("warn");
+  } else {
+    note.textContent = "Servidor directo (" + link.providerName + "): pulsa el play grande y empieza, sin captcha y sin popups (iframe aislado).";
+    note.classList.remove("warn");
+  }
+}
+
+function renderTrailer(d) {
+  $("langBar").innerHTML = "";
+  const note = $("playerNote");
+  note.textContent = "Tráiler oficial de YouTube.";
+  note.classList.remove("warn");
+  $("linkList").innerHTML = `
+    <div class="selector" style="cursor:default">
+      <div class="info"><span><b class="k">Trailer</b> oficial (YouTube)</span></div>
+      <div class="actions"><a class="iconbtn" href="${esc(d.trailer || d.trailerEmbed)}" target="_blank" title="Abrir en YouTube">↗</a></div>
+    </div>`;
+  playEmbed(d.trailerEmbed, 920, 360);
+}
+
+function playEmbed(url, width, height) {
+  const wrap = $("playerWrap");
+  const player = $("player");
+  stopVideo();
+  $("playerEmpty").classList.add("hidden");
+  player.classList.remove("hidden");
+  player.style.aspectRatio = (width || 920) + "/" + (height || 360);
+  player.src = url;
+  if (wrap) wrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+function resetPlayer() {
+  stopVideo();
+  const player = $("player");
+  player.classList.add("hidden");
+  player.removeAttribute("src");
+  $("playerEmpty").classList.remove("hidden");
+  $("playerNote").textContent = "";
+  $("playerNote").classList.remove("warn");
+  // el reproductor permanece tras la lista, nunca dentro de ella
+  const wrap = $("playerWrap");
+  if (wrap) $("linkList").after(wrap);
+}
+
+document.querySelectorAll(".tab[data-tab]").forEach((tab) => {
+  tab.addEventListener("click", () => { currentTab = tab.dataset.tab; renderTab(); });
+});
+$("lightsBtn").addEventListener("click", () => document.body.classList.toggle("lights"));
+$("backBtn").addEventListener("click", () => {
+  document.body.classList.remove("lights");
+  showView(lastView && lastView !== "detail" ? lastView : (lastQuery ? "results" : "landing"));
+  document.title = "Nueva Web — Buscar películas y series";
+});
+
+// ---------------------------------------------------------------------------
+// Reportar enlace (como el modal de la original)
+// ---------------------------------------------------------------------------
+function showReport(link) {
+  pendingReport = { type: currentDetail.kind === "episode" ? "episode" : "movie", id: String(link.id), label: link.providerName + " · " + link.langLabel + " · " + link.qualityLabel };
+  $("reportBox").classList.remove("hidden");
+  $("reportMeta").textContent = "(" + pendingReport.label + ")";
+  $("reportMsg").textContent = "";
+  $("reportText").focus();
+}
+function hideReport() {
+  $("reportBox").classList.add("hidden");
+  pendingReport = null;
+}
+$("reportCancel").addEventListener("click", hideReport);
+$("reportSend").addEventListener("click", async () => {
+  if (!pendingReport) return;
+  const problem = $("reportText").value.trim();
+  if (!problem) { $("reportMsg").textContent = "Escribe el problema."; return; }
+  $("reportMsg").textContent = "Enviando…";
+  try {
+    const res = await fetch("/api/report", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: pendingReport.type, id: pendingReport.id, problem }) });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    $("reportMsg").textContent = "Gracias por contactarnos. Revisaremos el enlace.";
+    $("reportText").value = "";
+    setTimeout(hideReport, 1400);
+  } catch (e) {
+    $("reportMsg").textContent = "No se pudo enviar: " + e.message;
+  }
+});
+
+detectLive();
+</script>
+</body>
+</html>
