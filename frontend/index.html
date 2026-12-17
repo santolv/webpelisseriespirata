@@ -88,8 +88,14 @@
   .selector .actions{display:flex;gap:6px;flex:0 0 auto}
   .iconbtn{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:7px;border:1px solid var(--border);background:var(--panel2);color:var(--text);text-decoration:none;font-size:14px;cursor:pointer}
   .iconbtn:hover{background:#27313d}
-  .playerwrap{background:#000;border:1px solid var(--border);border-radius:12px;overflow:hidden;margin:10px 0 14px}
+  .playerwrap{background:#000;border:1px solid var(--border);border-radius:12px;overflow:hidden;margin:10px 0 14px;position:relative}
   .playerwrap iframe{width:100%;display:block;border:0}
+  .playerwrap.fitEmbed iframe{position:absolute;left:0;top:0;width:920px;height:560px;transform-origin:0 0}
+  #fsOverlayBtn{position:absolute;top:8px;right:8px;z-index:6;width:42px;height:42px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(10,14,20,.72);color:#fff;font-size:19px;line-height:1;cursor:pointer}
+  .playerwrap:fullscreen{width:100%;height:100%;border:0;border-radius:0;margin:0;background:#000}
+  .playerwrap:fullscreen iframe,.playerwrap:fullscreen video{width:100%!important;height:100%!important;aspect-ratio:auto!important}
+  .playerwrap.fitEmbed:fullscreen iframe{width:920px!important;height:560px!important}
+  #playerWrap iframe:fullscreen,#playerVideo:fullscreen{width:100%;height:100%;background:#000}
   .playerempty{padding:24px;color:var(--muted);text-align:center}
   .reportbox{border:1px solid var(--border);background:var(--panel);border-radius:10px;padding:12px;margin:10px 0 14px}
   .reportbox textarea{width:100%;min-height:64px;background:#0e131a;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px;font:inherit;font-size:14px}
@@ -203,6 +209,7 @@
       <button class="tab" data-tab="embeds" id="tabEmbeds">Online</button>
       <button class="tab" data-tab="links" id="tabLinks">Descargas</button>
       <button class="btn small" id="lightsBtn" type="button" style="margin-left:auto">Lights Off</button>
+          <button class="btn small" id="fsBtn" type="button" style="margin-left:6px">⛶ Pantalla completa</button>
     </div>
 
     <div id="langBar" class="langbar"></div>
@@ -210,8 +217,9 @@
 
     <div class="playerwrap" id="playerWrap">
       <div class="playerempty" id="playerEmpty">Elige un servidor de la lista para verlo aquí.</div>
-      <iframe id="player" class="hidden" title="Reproductor" scrolling="no" referrerpolicy="unsafe-url" sandbox="allow-scripts allow-same-origin allow-forms allow-presentation" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen></iframe>
+      <iframe id="player" class="hidden" title="Reproductor" scrolling="no" referrerpolicy="unsafe-url" sandbox="allow-scripts allow-same-origin allow-forms allow-presentation" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen webkitallowfullscreen mozallowfullscreen></iframe>
       <video id="playerVideo" class="hidden" controls playsinline preload="metadata" style="width:100%;background:#000"></video>
+      <button id="fsOverlayBtn" type="button" aria-label="Pantalla completa sobre el reproductor" title="Pantalla completa (de esta página, no el botón del reproductor)">⛶</button>
     </div>
     <p id="playerNote"></p>
 
@@ -575,7 +583,23 @@ function renderTab() {
   const filtered = (d.links || []).filter((l) => l.type === typeKey && (currentLang === "ALL" || l.lang === currentLang));
   const links = typeKey === "s" ? sortedStreamLinks(filtered) : filtered;
   renderLinkList(links, typeKey);
-  // Marcar y reproducir el primero del filtro (directo si lo hay)
+  // Precargar en segundo plano el medio de los primeros servidores directos:
+  // el backend extrae el m3u8/mp4 del embed una sola vez (cachea 10 min).
+  if (typeKey === "s") {
+    let precargados = 0;
+    for (const l of links) {
+      if (precargados >= 2) break;
+      if (!l.requiresCaptcha && l.embedUrl) { fetchDirect(l.embedUrl); precargados++; }
+    }
+    // Precargar en segundo plano el iframe del primer servidor con captcha
+    // (PowVideo/Streamplay): su cuenta atrás y el widget del captcha quedan
+    // cargados mientras miras otro servidor (sin esperar ~5 s al cambiar).
+    const firstCaptcha = links.find((l) => l.requiresCaptcha && l.embedUrl);
+    const pl = $("player");
+    if (firstCaptcha && pl && pl.src !== firstCaptcha.embedUrl) pl.src = firstCaptcha.embedUrl;
+  }
+  // Marcar y reproducir el primero del filtro (directo si lo hay; si es de
+  // captcha, su iframe se carga ya en este momento, sin esperar a pulsar)
   if (typeKey === "s" && links.length) selectLink(links[0], true);
 }
 
@@ -638,6 +662,7 @@ function renderLinkList(links, typeKey) {
 }
 
 let hlsInstance = null;
+let playGen = 0;
 function stopVideo() {
   const video = $("playerVideo");
   try { video.pause(); } catch (_) {}
@@ -651,14 +676,26 @@ function stopVideo() {
 // m3u8/mp4 del embed y lo reproducimos en un <video> propio. Sin popups,
 // sin captcha para los servidores "Directo". Devuelve false si no hay medio
 // directo utilizable (entonces se usa el iframe con sandbox).
-async function playDirect(link, width, height) {
+// Precarga del medio directo: la promesa se comparte entre precarga y play,
+// así al pulsar un servidor ya precargado el <video> arranca sin esperar al embed.
+const directPrefetch = new Map();
+function fetchDirect(embedUrl) {
+  if (!directPrefetch.has(embedUrl)) {
+    const p = fetch("/api/direct?url=" + encodeURIComponent(embedUrl))
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+    directPrefetch.set(embedUrl, p);
+  }
+  return directPrefetch.get(embedUrl);
+}
+
+async function playDirect(link, width, height, gen) {
   const video = $("playerVideo");
   const player = $("player");
   try {
-    const res = await fetch("/api/direct?url=" + encodeURIComponent(link.embedUrl));
-    if (!res.ok) return false;
-    const data = await res.json();
-    if (!data.src) return false;
+    const data = await fetchDirect(link.embedUrl);
+    if (gen !== undefined && gen !== playGen) return false;
+    if (!data || !data.src) return false;
     player.classList.add("hidden");
     $("playerEmpty").classList.add("hidden");
     video.classList.remove("hidden");
@@ -693,11 +730,13 @@ function selectLink(link, autoplay) {
     // El reproductor permanece fijo bajo la lista (si se insertara entre las
     // filas, el siguiente innerHTML de la lista lo borraría del DOM).
   }
+  const gen = ++playGen;
   if (autoplay && link.embedUrl) {
     if (link.requiresCaptcha) {
       playEmbed(link.embedUrl, link.width || 920, link.height || 360);
     } else {
-      playDirect(link, link.width || 920, link.height || 360).then((ok) => {
+      playDirect(link, link.width || 920, link.height || 360, gen).then((ok) => {
+        if (gen !== playGen) return;
         if (!ok) playEmbed(link.embedUrl, link.width || 920, link.height || 360);
       });
     }
@@ -725,17 +764,79 @@ function renderTrailer(d) {
   playEmbed(d.trailerEmbed, 920, 360);
 }
 
+// PowVideo/Streamplay generan su reproductor a tamaño fijo (920x560, el de la
+// URL del embed) anclado arriba a la izquierda: si el iframe mide otra cosa,
+// sobra fondo a la derecha/abajo. Solución: viewport exacto del embed
+// (920x560, como el original) sin escalar en la página; en pantalla
+// completa se escala al tamaño de la pantalla solo al ampliar.
+function fitEmbedPlayer() {
+  const wrap = $("playerWrap");
+  const player = $("player");
+  if (!wrap || !player || !wrap.classList.contains("fitEmbed")) return;
+  const EW = Number(wrap.dataset.fitW || 1920);
+  const EH = Number(wrap.dataset.fitH || 1080);
+  const vw = wrap.clientWidth;
+  const vh = wrap.clientHeight;
+  if (!vw) return;
+  const isFs = !!document.fullscreenElement;
+  // En la página no se amplía nunca por CSS (viewport real = tamaño del
+  // embed, render nítido como el original); solo se reduce si no cabe.
+  // En pantalla completa sí se escala para llenar la pantalla.
+  let scale = isFs ? Math.min(vw / EW, vh / EH) : Math.min(vw / EW, 1);
+  player.style.transform = "scale(" + scale + ")";
+  player.style.left = ((vw - EW * scale) / 2) + "px";
+  if (isFs) {
+    wrap.style.height = "";
+    player.style.top = ((vh - EH * scale) / 2) + "px";
+  } else {
+    player.style.top = "0px";
+    wrap.style.height = (EH * scale) + "px";
+  }
+}
+window.addEventListener("resize", fitEmbedPlayer);
+document.addEventListener("fullscreenchange", () => requestAnimationFrame(fitEmbedPlayer));
+
 function playEmbed(url, width, height) {
   const wrap = $("playerWrap");
   const player = $("player");
   stopVideo();
   $("playerEmpty").classList.add("hidden");
   player.classList.remove("hidden");
-  player.style.aspectRatio = (width || 920) + "/" + (height || 360);
-  player.src = url;
+  const fitW = width || 920;
+  const fitH = height || 360;
+  if (fitH >= 560) {
+    wrap.classList.add("fitEmbed");
+    wrap.dataset.fitW = String(fitW);
+    wrap.dataset.fitH = String(fitH);
+    wrap.style.height = "";
+    player.style.aspectRatio = "";
+    player.style.width = fitW + "px";
+    player.style.height = fitH + "px";
+    player.style.left = "0px";
+    player.style.top = "0px";
+    player.style.transform = "";
+    if (player.src !== url) player.src = url;
+    fitEmbedPlayer();
+  } else {
+    wrap.classList.remove("fitEmbed");
+    wrap.style.height = "";
+    player.style.transform = "";
+    player.style.left = "";
+    player.style.top = "";
+    player.style.width = "";
+    player.style.height = "";
+    player.style.aspectRatio = (width || 920) + "/" + (height || 360);
+    if (player.src !== url) player.src = url;
+  }
   if (wrap) wrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 function resetPlayer() {
+  playGen++;
+  directPrefetch.clear();
+  const wrap0 = $("playerWrap");
+  const player0 = $("player");
+  if (wrap0) { wrap0.classList.remove("fitEmbed"); wrap0.style.height = ""; }
+  if (player0) { player0.style.transform = ""; player0.style.left = ""; player0.style.top = ""; player0.style.width = ""; player0.style.height = ""; }
   stopVideo();
   const player = $("player");
   player.classList.add("hidden");
@@ -752,6 +853,16 @@ document.querySelectorAll(".tab[data-tab]").forEach((tab) => {
   tab.addEventListener("click", () => { currentTab = tab.dataset.tab; renderTab(); });
 });
 $("lightsBtn").addEventListener("click", () => document.body.classList.toggle("lights"));
+// Pantalla completa propia sobre el contenedor: no depende del botón interno
+// del reproductor embebido (que en PowVideo a veces no amplía dentro del iframe).
+function togglePlayerFullscreen() {
+  const wrap = $("playerWrap");
+  if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+  if (wrap.requestFullscreen) wrap.requestFullscreen().catch(() => {});
+}
+$("fsBtn").addEventListener("click", togglePlayerFullscreen);
+$("fsOverlayBtn").addEventListener("click", togglePlayerFullscreen);
+$("playerWrap").addEventListener("dblclick", togglePlayerFullscreen);
 $("backBtn").addEventListener("click", () => {
   document.body.classList.remove("lights");
   showView(lastView && lastView !== "detail" ? lastView : (lastQuery ? "results" : "landing"));

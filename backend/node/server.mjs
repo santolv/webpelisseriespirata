@@ -38,24 +38,48 @@ import { fileURLToPath } from 'node:url';
 const BASE = 'https://hdfull.love';
 const CDN = 'https://hdfullcdn.cc';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+// frontend/ está en la raíz del repo: backend/node/../../frontend/index.html
+// (fallback a ./index.html por compatibilidad si se copia el servidor suelto).
+const FRONTEND_FILE =
+  [path.join(HERE, '..', '..', 'frontend', 'index.html'), path.join(HERE, 'index.html')].find((p) =>
+    fs.existsSync(p),
+  ) || path.join(HERE, '..', '..', 'frontend', 'index.html');
+// Carga .env (raíz del repo) sin pisar variables ya definidas en el entorno.
+for (const p of [path.join(HERE, '..', '..', '.env'), path.join(process.cwd(), '.env')]) {
+  try {
+    for (const line of fs.readFileSync(p, 'utf8').split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/);
+      if (m && process.env[m[1]] === undefined) {
+        let v = m[2].trim();
+        if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+        process.env[m[1]] = v;
+      }
+    }
+    break;
+  } catch {}
+}
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '127.0.0.1';
 const USERNAME = process.env.HDFULL_USER || '';
 const PASSWORD = process.env.HDFULL_PASSWORD || process.env.HDFULL_PASS || '';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
-const CURL_BIN = process.platform === 'win32' ? 'curl.exe' : 'curl';
+// curl bundled (backend/tools, con HTTP/3): la ruta TCP/TLS a HDFull puede
+// ser reseteada (curl 35); QUIC/UDP (HTTP/3) la salta. Fallback: curl del sistema.
+const BUNDLED_CURL = path.join(HERE, '..', 'tools', 'curl.exe');
+const USE_BUNDLED_CURL = process.platform === 'win32' && fs.existsSync(BUNDLED_CURL);
+const CURL_BIN = USE_BUNDLED_CURL ? BUNDLED_CURL : process.platform === 'win32' ? 'curl.exe' : 'curl';
+const CURL_HTTP_ARGS = USE_BUNDLED_CURL ? ['--http3'] : ['--http1.1'];
 const JAR_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'nueva-web-'));
 const JAR = path.join(JAR_DIR, 'cookies.txt');
 
 let loggedIn = false;
 let loginPromise = null;
-let directCache = null;
 
 // ---------------------------------------------------------------------------
 // curl con jar de cookies compartido (una sola sesión para el proxy)
 // ---------------------------------------------------------------------------
 function curl(args) {
-  const res = spawnSync(CURL_BIN, ['-sS', '-L', '--http1.1', '--max-time', '40', '-A', UA, '-c', JAR, '-b', JAR, ...args], { encoding: 'utf8', maxBuffer: 12 * 1024 * 1024 });
+  const res = spawnSync(CURL_BIN, ['-sS', '-L', '--compressed', ...CURL_HTTP_ARGS, '--max-time', '40', '-A', UA, '-c', JAR, '-b', JAR, ...args], { encoding: 'utf8', maxBuffer: 12 * 1024 * 1024 });
   if (res.status !== 0) throw new Error('curl falló: ' + (res.stderr || res.status));
   return res.stdout;
 }
@@ -342,7 +366,7 @@ function parseDetail(html, pathname) {
       embedUrl: prov && prov.embed ? prov.embed(l.code) : null,
       watchUrl: prov ? prov.watch(l.code) : null,
       extUrl: BASE + '/ext/' + Buffer.from(typeParam + '|' + l.id).toString('base64'),
-      width: 920,
+      width: prov && /streamplay|powvideo/.test(prov.domain) ? 920 : 920,
       height,
     };
   });
@@ -460,13 +484,92 @@ function readJsonBody(req) {
   });
 }
 
+function scanMediaText(text) {
+  const clean = String(text || '')
+    .replace(/&amp;/g, '&')
+    .replace(/(["'(=])\/\//g, '$1https://');
+  const m3u8 = (clean.match(/https?:\/\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?/i) || [])[0] || null;
+  const mp4 = (clean.match(/https?:\/\/[^\s"'<>\\]+\.mp4(?:\?[^\s"'<>\\]*)?/i) || [])[0] || null;
+  return { m3u8, mp4 };
+}
+function parseJsString(s, start) {
+  const q = s[start];
+  if (q !== "'" && q !== '"') return null;
+  let out = '';
+  let i = start + 1;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '\\') {
+      const n = s[i + 1];
+      if (n === undefined) return null;
+      if (n === 'n') { out += '\n'; i += 2; }
+      else if (n === 'r') { out += '\r'; i += 2; }
+      else if (n === 't') { out += '\t'; i += 2; }
+      else if (n === 'b') { out += '\b'; i += 2; }
+      else if (n === 'f') { out += '\f'; i += 2; }
+      else if (n === 'v') { out += '\v'; i += 2; }
+      else if (n === 'x') { out += String.fromCharCode(parseInt(s.slice(i + 2, i + 4), 16) || 0); i += 4; }
+      else if (n === 'u') { out += String.fromCharCode(parseInt(s.slice(i + 2, i + 6), 16) || 0); i += 6; }
+      else if (n === '\n') { i += 2; }
+      else { out += n; i += 2; }
+    } else if (c === q) {
+      return [out, i + 1];
+    } else { out += c; i++; }
+  }
+  return null;
+}
+function packToken(n, radix) {
+  if (n === 0) return '0';
+  let out = '';
+  while (n > 0) {
+    const d = n % radix;
+    out = (d < 10 ? String(d) : d <= 35 ? String.fromCharCode(97 + d - 10) : String.fromCharCode(d + 29)) + out;
+    n = Math.floor(n / radix);
+  }
+  return out;
+}
+function unpackPackers(html) {
+  const out = [];
+  let idx = 0;
+  while (true) {
+    const i = html.indexOf('eval(function(p,a,c,k,e,d)', idx);
+    if (i < 0) break;
+    idx = i + 14;
+    const call = html.indexOf('}(', i);
+    if (call < 0) continue;
+    let pos = call + 2;
+    while (pos < html.length && (html[pos] === ' ' || html[pos] === '\t')) pos++;
+    const p1 = parseJsString(html, pos);
+    if (!p1) continue;
+    let payload = p1[0];
+    pos = p1[1];
+    const ints = [];
+    for (let k = 0; k < 2; k++) {
+      while (pos < html.length && (html[pos] === ' ' || html[pos] === ',')) pos++;
+      const st = pos;
+      while (pos < html.length && html[pos] >= '0' && html[pos] <= '9') pos++;
+      ints.push(parseInt(html.slice(st, pos), 10));
+    }
+    while (pos < html.length && (html[pos] === ' ' || html[pos] === ',')) pos++;
+    const p2 = parseJsString(html, pos);
+    if (!p2 || !ints[0] || !ints[1]) continue;
+    const dict = p2[0].split('|');
+    for (let c = ints[1] - 1; c >= 0; c--) {
+      const v = dict[c] || '';
+      if (v) payload = payload.replace(new RegExp('\\b' + packToken(c, ints[0]).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g'), () => v);
+    }
+    out.push(payload);
+  }
+  return out;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     const pathname = url.pathname;
 
     if (pathname === '/' || pathname === '/index.html') {
-      const html = fs.readFileSync(path.join(HERE, 'index.html'), 'utf8');
+      const html = fs.readFileSync(FRONTEND_FILE, 'utf8');
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(html);
       return;
@@ -538,20 +641,21 @@ const server = http.createServer(async (req, res) => {
       try { parsed = new URL(embedUrl); } catch { sendJson(res, { error: 'URL no válida' }, 400); return; }
       const ALLOWED_HOSTS = new Set(['powvideo.org', 'powwideo.org', 'streamplay.to', 'upstream.to', 'cloudvideo.tv', 'gamovideo.com', 'vidoza.net', 'vidmoly.biz', 'vidmoly.me', 'mixdrop.bz', 'streamtape.com', 'hqq.tv', 'waaw.tv']);
       if (!ALLOWED_HOSTS.has(parsed.hostname)) { sendJson(res, { error: 'Proveedor no permitido' }, 400); return; }
-      if (!directCache) directCache = new Map();
-      const cached = directCache.get(embedUrl);
-      if (cached && cached.expires > Date.now()) { sendJson(res, cached.value); return; }
-      const html = curl(['-sS', '-L', '--http1.1', '--max-time', '40', '-A', UA, '-H', 'Referer: https://hdfull.love/', embedUrl]);
+      const html = curl(['-sS', '-L', '--max-time', '40', '-A', UA, '-H', 'Referer: https://hdfull.love/', embedUrl]);
       const clean = html.replace(/&amp;/g, '&');
-      const m3u8 = (clean.match(/https?:\/\/[^\s"'<>]+\.m3u8(?:\?[^\s"'<>]*)?/i) || [])[0] || null;
-      const mp4 = (clean.match(/https?:\/\/[^\s"'<>]+\.mp4(?:\?[^\s"'<>]*)?/i) || [])[0] || null;
+      let { m3u8, mp4 } = scanMediaText(clean);
+      if (!m3u8 && !mp4) {
+        for (const unpacked of unpackPackers(clean)) {
+          const r = scanMediaText(unpacked);
+          if (r.m3u8 || r.mp4) { m3u8 = r.m3u8; mp4 = r.mp4; break; }
+        }
+      }
       const needsCaptcha = /recaptcha|hcaptcha|turnstile/i.test(clean) && !m3u8 && !mp4;
       const value = m3u8
         ? { src: m3u8, type: 'hls', requiresCaptcha: false }
         : mp4
           ? { src: mp4, type: 'mp4', requiresCaptcha: false }
           : { src: null, type: null, requiresCaptcha: needsCaptcha };
-      directCache.set(embedUrl, { value, expires: Date.now() + 10 * 60 * 1000 });
       sendJson(res, value);
       return;
     }

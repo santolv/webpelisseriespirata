@@ -6,10 +6,15 @@ y ficha con **Trailer / Online / Descargas**.
 
 ## Arranque (importante: por HTTP, no `file://`)
 
+Elige **un** backend (Node o Rust); ambos sirven el mismo `frontend/`:
+
 ```powershell
 $env:HDFULL_USER = "tu_usuario"
 $env:HDFULL_PASSWORD = "tu_password"
-node server.mjs
+# Opción Node:
+node backend/node/server.mjs
+# Opción Rust (sin dependencias externas):
+cargo run --manifest-path backend/rust/Cargo.toml
 # entra en http://127.0.0.1:8080
 ```
 
@@ -93,9 +98,9 @@ mexa, 1fichier, katfile, nitroflare, uptobox, clicknupload.
 
 | Archivo | Qué es |
 |---|---|
-| `index.html` | Buscador + apartados + resultados + ficha. Sin datos precargados. |
-| `server.mjs` | Proxy sin dependencias (login, búsqueda, apartados, ficha, episodios, directo, reportes). Sirve por HTTP en `127.0.0.1:8080`. |
-| `.env.example` | Modelo de variables de entorno. |
+| `frontend/index.html` | Buscador + apartados + resultados + ficha. Sin datos precargados. |
+| `backend/node/server.mjs` | Backend Node (sin dependencias): proxy con HDFull. Sirve por HTTP en `127.0.0.1:8080`. |
+| `backend/rust/` (`Cargo.toml` + `src/main.rs`) | Backend Rust equivalente, sin dependencias externas; usa `curl.exe` igual que Node. Intercambiable con el de Node. |
 
 ## Notas
 
