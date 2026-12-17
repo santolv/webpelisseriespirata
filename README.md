@@ -39,10 +39,15 @@ original):
 ## Vídeo: sin popups y reproducción directa cuando se puede
 
 - El reproductor va en un iframe con
-  **`sandbox="allow-scripts allow-same-origin allow-presentation"`** (sin
-  `allow-popups`): los popups/popunders publicitarios del host no pueden
+  **`sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"`**
+  (sin `allow-popups`): los popups/popunders publicitarios del host no pueden
   abrirse. Verificado con clic real de ratón: sin sandbox el clic en PowVideo
   abría una pestaña de publicidad; con sandbox no se abre ninguna.
+  `allow-forms` es imprescindible: tras resolver el captcha de PowVideo, su
+  página envía el token con un formulario POST a `/video-<code>.html`; sin
+  ese permiso Chrome lo bloquea en silencio («Blocked form submission…
+  el 'allow-forms' permission is not set») y el captcha se pone en verde
+  pero el vídeo nunca carga.
 - Servidores **«Directo»** (Vidmoly, Streamtape, Mixdrop…): el servidor
   extrae el **m3u8/mp4** de su página de embed (`GET /api/direct?url=...`,
   con Referer de HDFull) y el vídeo se reproduce en un **`<video>` propio
