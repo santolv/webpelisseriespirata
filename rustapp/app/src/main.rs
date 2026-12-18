@@ -222,6 +222,11 @@ struct App {
     player_rect: Option<egui::Rect>,
     pending_embed: Option<String>,
     pending_webview: Option<(String, String)>, // (embed_url, referer)
+    webview_fullscreen: bool,
+    egui_ctx: egui::Context,
+    ipc_tx: mpsc::Sender<String>,
+    ipc_rx: mpsc::Receiver<String>,
+    screen_rect: egui::Rect,
     player_port: u16,
     player_nonce: u64,
     webview: Option<WebViewBox>,
@@ -251,6 +256,7 @@ impl App {
         ctx.set_style(style);
         let (tx, rx) = spawn_worker();
         let (poster_tx, poster_rx) = mpsc::channel::<(String, Option<Arc<egui::ColorImage>>)>();
+        let (ipc_tx, ipc_rx) = mpsc::channel::<String>();
         App {
             tx,
             rx,
@@ -286,6 +292,11 @@ impl App {
             player_rect: None,
             pending_embed: None,
             pending_webview: None,
+            webview_fullscreen: false,
+            egui_ctx: ctx.clone(),
+            ipc_tx,
+            ipc_rx,
+            screen_rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0)),
             player_port: start_player_server(),
             player_nonce: 0,
             webview: None,
@@ -633,6 +644,10 @@ impl App {
     }
 
     fn stop_player(&mut self) {
+        if self.webview_fullscreen {
+            self.webview_fullscreen = false;
+            self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
         if let Some(mut child) = self.player_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -760,10 +775,20 @@ impl App {
             // sí viaja (igual que en la web, donde funciona).
             let _ = referer;
             self.player_nonce += 1;
+            // La página de PowVideo se genera al tamaño que lleva la URL del
+            // embed (…-920x560.html por defecto): si se pide tal cual, queda
+            // pequeña en el hueco. Se pide exactamente al tamaño del área
+            // reservada para que el reproductor nazca a ese tamaño (su
+            // stream 1080p se muestra a esa resolución, sin reescalar CSS).
+            let (target_w, target_h) = self
+                .player_rect
+                .map(|r| ((r.width().round() as i64).clamp(320, 2560), (r.height().round() as i64).clamp(180, 1440)))
+                .unwrap_or((1280, 720));
+            let sized_url = resize_embed(url, target_w, target_h);
             let page_url = format!(
                 "http://127.0.0.1:{}/player?src={}&n={}",
                 self.player_port,
-                percent_encode(url),
+                percent_encode(&sized_url),
                 self.player_nonce
             );
             if let Some(wv) = &self.webview {
@@ -782,6 +807,12 @@ impl App {
                 .with_url(page_url.clone())
                 .with_autoplay(true)
                 .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Deny)
+                .with_ipc_handler({
+                    let tx = self.ipc_tx.clone();
+                    move |req| {
+                        let _ = tx.send(req.body().clone());
+                    }
+                })
                 .with_bounds(bounds)
                 .build_as_child(frame)
             {
@@ -805,7 +836,9 @@ impl App {
 
     fn sync_webview_bounds(&mut self) {
         #[cfg(windows)]
-        if let (Some(wv), Some(r)) = (&self.webview, self.player_rect) {
+        let effective = if self.webview_fullscreen { Some(self.screen_rect) } else { self.player_rect };
+        #[cfg(windows)]
+        if let (Some(wv), Some(r)) = (&self.webview, effective) {
             if self.webview_rect != Some(r) {
                 let _ = wv.set_bounds(wry::Rect {
                     position: wry::dpi::LogicalPosition::new(r.min.x as i32, r.min.y as i32).into(),
@@ -852,13 +885,23 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll();
+        self.screen_rect = ctx.screen_rect();
+        while let Ok(msg) = self.ipc_rx.try_recv() {
+            if msg == "fs-enter" && !self.webview_fullscreen {
+                self.webview_fullscreen = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            } else if msg == "fs-exit" && self.webview_fullscreen {
+                self.webview_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+        }
         self.top_hwnd = get_top_hwnd(frame);
         self.top_ppp = ctx.pixels_per_point();
         if self.pending_embed.is_some() {
             let url = self.pending_embed.clone().unwrap();
             self.start_embedded(&url);
         }
-        if self.pending_webview.is_some() {
+        if self.pending_webview.is_some() && (self.player_rect.is_some() || self.webview.is_some()) {
             let (url, referer) = self.pending_webview.clone().unwrap();
             self.start_embedded_webview(frame, &url, &referer);
         }
@@ -1108,14 +1151,23 @@ impl App {
             ui.add_space(10.0);
         }
 
-        // Área del reproductor incrustado (mpv con --wid sobre ventana hija)
+        // Área del reproductor incrustado (mpv con --wid / WebView2): ajuste
+        // contain al ancho Y alto visibles de la ventana, sin desbordar ni
+        // recortar, centrado horizontalmente y en 16:9.
         if self.player_active() || self.pending_embed.is_some() || self.pending_webview.is_some() || self.webview.is_some() {
-            let width = ui.available_width();
-            let height = (width * 9.0 / 16.0).clamp(200.0, 520.0);
-            let (prect, _presp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-            self.player_rect = Some(prect);
-            self.sync_player_window();
-            self.sync_webview_bounds();
+            let avail_w = ui.available_width();
+            let avail_h = (self.screen_rect.height() - 170.0).max(180.0);
+            let (width, height) = contain_16_9(avail_w, avail_h);
+            ui.horizontal(|ui| {
+                let leftover = (avail_w - width).max(0.0);
+                if leftover > 2.0 {
+                    ui.add_space(leftover / 2.0);
+                }
+                let (prect, _presp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+                self.player_rect = Some(prect);
+                self.sync_player_window();
+                self.sync_webview_bounds();
+            });
             ui.add_space(10.0);
         } else {
             self.player_rect = None;
@@ -1434,6 +1486,35 @@ impl App {
 // ---------------------------------------------------------------------------
 // Reproductor externo (mpv) y apertura en navegador (fallback)
 // ---------------------------------------------------------------------------
+/// Ajuste contain 16:9 dentro del espacio disponible (ancho y alto):
+/// devuelve el mayor rect 16:9 que cabe sin desbordar ni recortar.
+fn contain_16_9(avail_w: f32, avail_h: f32) -> (f32, f32) {
+    let mut w = avail_w.max(1.0);
+    let mut h = w * 9.0 / 16.0;
+    if h > avail_h && avail_h > 0.0 {
+        h = avail_h;
+        w = h * 16.0 / 9.0;
+    }
+    (w.min(avail_w.max(1.0)), h)
+}
+
+fn resize_embed(url: &str, w: i64, h: i64) -> String {
+    // Sustituye el segmento -<W>x<H>.html final (p. ej. -920x560.html) por el
+    // tamaño destino; si la URL no trae ese patrón se devuelve intacta.
+    if let Some(stem) = url.strip_suffix(".html") {
+        if let Some(dash) = stem.rfind('-') {
+            let seg = &stem[dash + 1..];
+            let mut parts = seg.splitn(2, 'x');
+            let a = parts.next().unwrap_or("");
+            let b = parts.next().unwrap_or("");
+            if !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()) {
+                return format!("{}-{}x{}.html", &stem[..dash], w, h);
+            }
+        }
+    }
+    url.to_string()
+}
+
 fn percent_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -1494,7 +1575,7 @@ fn start_player_server() -> u16 {
                         .unwrap_or_default();
                     let esc = src.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
                     let page = format!(
-                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000}}iframe{{width:100%;height:100%;border:0;display:block}}</style></head><body><iframe src=\"{}\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe></body></html>",
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}iframe{{width:100%;height:100%;border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}</style></head><body><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><script>document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
                         esc
                     );
                     ("200 OK", page)
