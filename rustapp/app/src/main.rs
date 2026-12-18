@@ -75,7 +75,21 @@ fn spawn_worker() -> (mpsc::Sender<Req>, mpsc::Receiver<Resp>) {
 // Pósters (descarga en segundo plano + caché de texturas)
 // ---------------------------------------------------------------------------
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+// Paleta del diseño (noche oscuro, estilo Apple/Netflix, sin degradados ni cristal)
+const BG: egui::Color32 = egui::Color32::from_rgb(0, 0, 0);
+const SURFACE: egui::Color32 = egui::Color32::from_rgb(28, 28, 30);
+const SURFACE2: egui::Color32 = egui::Color32::from_rgb(44, 44, 46);
+const LINE: egui::Color32 = egui::Color32::from_rgb(28, 28, 30);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(245, 245, 247);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(142, 142, 147);
+const MUTED2: egui::Color32 = egui::Color32::from_rgb(161, 161, 166);
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(229, 9, 20);
+const ACCENT_HOVER: egui::Color32 = egui::Color32::from_rgb(196, 8, 18);
+const RED_SMALL: egui::Color32 = egui::Color32::from_rgb(255, 69, 58);
+const CARD: egui::Color32 = egui::Color32::from_rgb(17, 17, 19);
+const GHOST_BORDER: egui::Color32 = egui::Color32::from_rgb(58, 58, 60);
+const DESC_TEXT: egui::Color32 = egui::Color32::from_rgb(209, 209, 214);
+const WHITE: egui::Color32 = egui::Color32::WHITE;
 
 #[cfg(windows)]
 type WebViewBox = wry::WebView;
@@ -244,12 +258,34 @@ impl App {
         let mut style = egui::Style::default();
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
-        style.visuals.panel_fill = egui::Color32::from_rgb(11, 11, 15);
-        style.visuals.window_fill = egui::Color32::from_rgb(18, 18, 22);
-        style.visuals.extreme_bg_color = egui::Color32::from_rgb(24, 24, 28);
+        style.visuals.dark_mode = true;
+        style.visuals.override_text_color = Some(TEXT);
+        style.visuals.weak_text_color = Some(MUTED);
+        style.visuals.panel_fill = SURFACE;
+        style.visuals.window_fill = BG;
+        style.visuals.extreme_bg_color = BG;
+        style.visuals.faint_bg_color = BG;
+        style.visuals.text_edit_bg_color = Some(SURFACE);
+        style.visuals.window_corner_radius = egui::CornerRadius::same(12);
         style.visuals.hyperlink_color = ACCENT;
         style.visuals.selection.bg_fill = ACCENT;
-        style.visuals.selection.stroke.color = egui::Color32::WHITE;
+        style.visuals.selection.stroke = egui::Stroke::new(1.0, WHITE);
+        style.visuals.widgets.noninteractive.bg_fill = SURFACE;
+        style.visuals.widgets.noninteractive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, LINE);
+        style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        style.visuals.widgets.hovered.bg_fill = SURFACE;
+        style.visuals.widgets.hovered.weak_bg_fill = egui::Color32::TRANSPARENT;
+        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, LINE);
+        style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        style.visuals.widgets.active.bg_fill = SURFACE;
+        style.visuals.widgets.active.weak_bg_fill = egui::Color32::TRANSPARENT;
+        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, LINE);
+        style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        style.visuals.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+        style.visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, LINE);
+        style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
         style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(24.0));
         style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
         style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
@@ -570,8 +606,8 @@ impl App {
                 return resp;
             }
         }
-        ui.painter().rect_filled(rect, 6.0, egui::Color32::from_rgb(32, 40, 52));
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(16.0), egui::Color32::GRAY);
+        ui.painter().rect_filled(rect, 6.0, SURFACE);
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(16.0), MUTED);
         resp
     }
 
@@ -600,7 +636,7 @@ impl App {
             if !item.languages.is_empty() {
                 meta.push_str(&item.languages.join(" · "));
             }
-            ui.label(egui::RichText::new(meta).color(egui::Color32::GRAY).small());
+            ui.label(egui::RichText::new(meta).color(MUTED).small());
             if ui.add(egui::Button::new(egui::RichText::new("Ver").strong()).fill(ACCENT).min_size(egui::vec2(132.0, 28.0))).clicked() {
                 self.open_detail(&path);
             }
@@ -870,7 +906,7 @@ impl App {
                 if !item.languages.is_empty() {
                     meta.push_str(&item.languages.join(" · "));
                 }
-                ui.label(egui::RichText::new(meta).color(egui::Color32::GRAY).small());
+                ui.label(egui::RichText::new(meta).color(MUTED).small());
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Ver").clicked() {
@@ -968,7 +1004,7 @@ impl eframe::App for App {
             }
             if !self.status_msg.is_empty() {
                 let is_error = self.status_msg.contains("Error") || self.status_msg.contains("No se pudo");
-                let color = if is_error { egui::Color32::from_rgb(255, 138, 131) } else { egui::Color32::GRAY };
+                let color = if is_error { egui::Color32::from_rgb(255, 138, 131) } else { MUTED };
                 ui.label(egui::RichText::new(&self.status_msg).color(color).small());
             }
         });
@@ -981,7 +1017,7 @@ impl eframe::App for App {
                         ui.vertical_centered(|ui| {
                             ui.label(egui::RichText::new("Iniciar sesión en HDFull").strong().size(24.0));
                             ui.add_space(6.0);
-                            ui.add(egui::Label::new(egui::RichText::new("Introduce tu usuario y contraseña. Quedan en memoria en esta sesión (o en .env si marcas guardar). También puedes definir HDFULL_USER/HDFULL_PASSWORD o un .env junto a la app.").color(egui::Color32::GRAY)).wrap_mode(egui::TextWrapMode::Wrap));
+                            ui.add(egui::Label::new(egui::RichText::new("Introduce tu usuario y contraseña. Quedan en memoria en esta sesión (o en .env si marcas guardar). También puedes definir HDFULL_USER/HDFULL_PASSWORD o un .env junto a la app.").color(MUTED)).wrap_mode(egui::TextWrapMode::Wrap));
                             ui.add_space(14.0);
                             ui.label("Usuario");
                             let _r_user = ui.add(egui::TextEdit::singleline(&mut self.login_user).desired_width(320.0));
@@ -1004,7 +1040,7 @@ impl eframe::App for App {
                         ui.vertical_centered(|ui| {
                             ui.label(egui::RichText::new("¿Qué quieres ver?").strong().size(34.0));
                             ui.add_space(6.0);
-                            ui.add(egui::Label::new(egui::RichText::new("Busca como en la web original: los resultados y los vídeos vienen en vivo de HDFull, sin navegador.").color(egui::Color32::GRAY)).wrap_mode(egui::TextWrapMode::Wrap));
+                            ui.add(egui::Label::new(egui::RichText::new("Busca como en la web original: los resultados y los vídeos vienen en vivo de HDFull, sin navegador.").color(MUTED)).wrap_mode(egui::TextWrapMode::Wrap));
                             ui.add_space(18.0);
                             ui.horizontal(|ui| {
                                 for q in ["Greyhound", "spider-man", "La que se avecina"] {
@@ -1017,7 +1053,7 @@ impl eframe::App for App {
                                 }
                             });
                             ui.add_space(20.0);
-                            ui.label(egui::RichText::new("🔎 Búsqueda en vivo · 🎬 Películas y Series · ▶ Vídeo directo sin captcha cuando el servidor lo permite").color(egui::Color32::GRAY).small());
+                            ui.label(egui::RichText::new("🔎 Búsqueda en vivo · 🎬 Películas y Series · ▶ Vídeo directo sin captcha cuando el servidor lo permite").color(MUTED).small());
                         });
                     }
                     View::Results => {
@@ -1051,13 +1087,13 @@ impl eframe::App for App {
                         }
                     }
                     View::Listing => {
-                        ui.label(egui::RichText::new(&self.listing_title.clone()).strong().size(19.0));
+                        ui.label(egui::RichText::new(&self.listing_title.clone()).strong().size(32.0));
                         ui.separator();
                         let items = self.listing_items.clone();
                         self.item_grid(ui, ctx, &items);
                         if items.is_empty() && !self.pending {
                             ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new("Sin resultados en este apartado.").color(egui::Color32::GRAY));
+                                ui.label(egui::RichText::new("Sin resultados en este apartado.").color(MUTED));
                             });
                         }
                         if self.listing_has_next && ui.add(egui::Button::new(egui::RichText::new("Ver más").strong()).fill(ACCENT)).clicked() {
@@ -1077,7 +1113,7 @@ impl eframe::App for App {
                             ui.vertical_centered(|ui| {
                                 ui.spinner();
                                 ui.add_space(10.0);
-                                ui.label(egui::RichText::new("Cargando ficha…").color(egui::Color32::GRAY));
+                                ui.label(egui::RichText::new("Cargando ficha…").color(MUTED));
                             });
                         } else {
                             self.render_detail(ui, ctx);
@@ -1179,7 +1215,7 @@ impl App {
                 if poster.is_empty() {
                     ui.label(egui::RichText::new(&title).strong().size(27.0));
                     if let Some(sub) = &subtitle {
-                        ui.label(egui::RichText::new(sub).color(egui::Color32::GRAY).italics());
+                        ui.label(egui::RichText::new(sub).color(MUTED).italics());
                     }
                 }
                 ui.add_space(4.0);
@@ -1188,7 +1224,7 @@ impl App {
                         return;
                     }
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(label).color(egui::Color32::GRAY));
+                        ui.label(egui::RichText::new(label).color(MUTED));
                         ui.label(egui::RichText::new(value).strong());
                     });
                 };
@@ -1284,7 +1320,7 @@ impl App {
                             if !meta.is_empty() { meta.push_str(" · "); }
                             meta.push_str(&ep.date_aired);
                         }
-                        ui.label(egui::RichText::new(meta).color(egui::Color32::GRAY).small());
+                        ui.label(egui::RichText::new(meta).color(MUTED).small());
                     });
                 });
                 ui.separator();
@@ -1451,7 +1487,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(format!("[{}]", link.lang));
                 ui.label(format!("{} · {}", link.lang_label, link.provider_name));
-                ui.label(egui::RichText::new(&link.quality_label).color(egui::Color32::GRAY));
+                ui.label(egui::RichText::new(&link.quality_label).color(MUTED));
                 if type_key == "s" {
                     if link.requires_captcha {
                         ui.label(egui::RichText::new("Captcha").color(egui::Color32::from_rgb(231, 182, 74)));
