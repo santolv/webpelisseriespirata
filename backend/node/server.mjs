@@ -256,6 +256,41 @@ function parseSearchPage(html, query) {
   return { query, sections, items: allItems };
 }
 
+// Búsqueda con variantes: con guion ("spider-man") HDFull normaliza pegando las
+// palabras ("spiderman") y solo casa títulos con esa palabra junta, devolviendo
+// casi nada. La variante con espacio ("spider man") devuelve la saga completa.
+// Se buscan ambas y se fusionan sin duplicados (primero la variante con espacio).
+async function doSearchMerged(query) {
+  const spaced = query.replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!spaced || spaced === query) {
+    return parseSearchPage(await doSearch(query), query);
+  }
+  let merged = null;
+  for (const variant of [spaced, query]) {
+    const parsed = parseSearchPage(await doSearch(variant), variant);
+    if (!merged) { merged = parsed; continue; }
+    const byKind = new Map(merged.sections.map((s) => [s.kind, s]));
+    for (const sec of parsed.sections) {
+      const existing = byKind.get(sec.kind);
+      if (!existing) { merged.sections.push(sec); byKind.set(sec.kind, sec); continue; }
+      const seen = new Set(existing.items.map((i) => i.path));
+      for (const it of sec.items) {
+        if (!seen.has(it.path)) { existing.items.push(it); seen.add(it.path); }
+      }
+    }
+    const seenAll = new Set(merged.items.map((i) => i.path));
+    for (const it of parsed.items) {
+      if (!seenAll.has(it.path)) { merged.items.push(it); seenAll.add(it.path); }
+    }
+  }
+  merged.query = query;
+  for (const sec of merged.sections) {
+    if (sec.kind === 'serie') sec.heading = `Resultados en series para: "${query}"`;
+    else if (sec.kind === 'movie') sec.heading = `Resultados en películas para: "${query}"`;
+  }
+  return merged;
+}
+
 // --- Listados de sección (/peliculas, /series...): mismos bloques "tt view" ---
 function parseTiles(html) {
   const items = [];
@@ -583,8 +618,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/search') {
       const q = (url.searchParams.get('q') || '').trim();
       if (q.length < 2) { sendJson(res, { error: 'Escribe al menos 2 caracteres' }, 400); return; }
-      const html = await doSearch(q);
-      sendJson(res, parseSearchPage(html, q));
+      sendJson(res, await doSearchMerged(q));
       return;
     }
 

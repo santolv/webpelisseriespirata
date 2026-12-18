@@ -101,6 +101,7 @@ mexa, 1fichier, katfile, nitroflare, uptobox, clicknupload.
 | `frontend/index.html` | Buscador + apartados + resultados + ficha. Sin datos precargados. |
 | `backend/node/server.mjs` | Backend Node (sin dependencias): proxy con HDFull. Sirve por HTTP en `127.0.0.1:8080`. |
 | `backend/rust/` (`Cargo.toml` + `src/main.rs`) | Backend Rust equivalente, sin dependencias externas; usa `curl.exe` igual que Node. Intercambiable con el de Node. |
+| `rustapp/` | Todo lo demás en Rust: `rustapp/backend/` (copia del servidor Rust) y `rustapp/app/` — app de escritorio egui en un solo ejecutable (`rustapp/nueva-web-app.exe`), sin navegador ni servidor web. Ver `rustapp/README.md`. |
 
 ## Notas
 

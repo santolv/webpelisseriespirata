@@ -434,16 +434,27 @@ struct Section {
     items: Vec<Item>,
 }
 fn block_slices(html: &str) -> Vec<String> {
-    let marker = "inner-6 tt view";
+    // Las tarjetas de series llevan doble espacio en la clase
+    // ("span-6 inner-6 tt  view") y las de películas uno solo ("tt view"):
+    // hay que aceptar cualquier whitespace entre "tt" y "view", o las
+    // series no se encuentran nunca (bug: búsquedas de series vacías).
     let mut starts: Vec<usize> = Vec::new();
     let mut from = 0;
-    while let Some(p) = html[from..].find(marker) {
+    while let Some(p) = html[from..].find("inner-6") {
         let idx = from + p;
-        let start = html[..idx].rfind("<div").unwrap_or(idx);
-        if starts.last() != Some(&start) {
-            starts.push(start);
+        let after = &html[idx + "inner-6".len()..];
+        let rest = after.trim_start();
+        let ok = after.chars().next().is_some_and(|c| c.is_whitespace())
+            && rest.starts_with("tt")
+            && rest[2..].chars().next().is_some_and(|c| c.is_whitespace())
+            && rest[2..].trim_start().starts_with("view");
+        if ok {
+            let start = html[..idx].rfind("<div").unwrap_or(idx);
+            if starts.last() != Some(&start) {
+                starts.push(start);
+            }
         }
-        from = idx + marker.len();
+        from = idx + "inner-6".len();
     }
     let mut out = Vec::new();
     for (i, &s) in starts.iter().enumerate() {
@@ -619,6 +630,50 @@ impl State {
             html = attempt(&fresh_csrf(&home2))?;
         }
         Ok(html)
+    }
+
+    // Con guion ("spider-man") HDFull normaliza pegando las palabras
+    // ("spiderman") y solo casa títulos con esa palabra junta, devolviendo
+    // casi nada. La variante con espacio ("spider man") devuelve la saga
+    // completa. Se buscan ambas y se fusionan sin duplicados (primero la
+    // variante con espacio).
+    fn do_search_merged(&self, query: &str) -> Result<(Vec<Section>, Vec<Item>), String> {
+        let spaced = query.split('-').collect::<Vec<_>>().join(" ");
+        let spaced = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+        if spaced.is_empty() || spaced == query {
+            let html = self.do_search(query)?;
+            return Ok(parse_search_page(&html, query));
+        }
+        let mut merged_sections: Vec<Section> = Vec::new();
+        let mut merged_items: Vec<Item> = Vec::new();
+        for variant in [spaced.as_str(), query] {
+            let html = self.do_search(variant)?;
+            let (sections, items) = parse_search_page(&html, variant);
+            for sec in sections {
+                if let Some(existing) = merged_sections.iter_mut().find(|s| s.kind == sec.kind) {
+                    for it in sec.items {
+                        if !existing.items.iter().any(|x| x.path == it.path) {
+                            existing.items.push(it);
+                        }
+                    }
+                } else {
+                    merged_sections.push(sec);
+                }
+            }
+            for it in items {
+                if !merged_items.iter().any(|x| x.path == it.path) {
+                    merged_items.push(it);
+                }
+            }
+        }
+        for sec in merged_sections.iter_mut() {
+            if sec.kind == "serie" {
+                sec.heading = format!("Resultados en series para: \"{}\"", query);
+            } else if sec.kind == "movie" {
+                sec.heading = format!("Resultados en películas para: \"{}\"", query);
+            }
+        }
+        Ok((merged_sections, merged_items))
     }
 }
 fn parse_tiles(html: &str) -> Vec<Item> {
@@ -1436,8 +1491,7 @@ fn handle(st: &State, method: &str, target: &str, body: &str) -> Result<(u16, St
             if q.chars().count() < 2 {
                 return Ok((400, "application/json; charset=utf-8".into(), err_json("Escribe al menos 2 caracteres")));
             }
-            let html = st.do_search(&q)?;
-            let (sections, items) = parse_search_page(&html, &q);
+            let (sections, items) = st.do_search_merged(&q)?;
             Ok((200, "application/json; charset=utf-8".into(), search_json(&q, &sections, &items)))
         }
         "/api/listing" => {

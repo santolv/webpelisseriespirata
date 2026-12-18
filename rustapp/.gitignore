@@ -1,0 +1,5 @@
+/target/
+backend/target/
+app/target/
+*.exe
+tools/

@@ -1,0 +1,15 @@
+[package]
+name = "nueva-web-app"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "nueva-web-app"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.32"
+image = "0.25"
+
+[profile.release]
+strip = true
