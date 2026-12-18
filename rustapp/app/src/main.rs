@@ -90,6 +90,15 @@ const CARD: egui::Color32 = egui::Color32::from_rgb(17, 17, 19);
 const GHOST_BORDER: egui::Color32 = egui::Color32::from_rgb(58, 58, 60);
 const DESC_TEXT: egui::Color32 = egui::Color32::from_rgb(209, 209, 214);
 const WHITE: egui::Color32 = egui::Color32::WHITE;
+fn poster_bg(path: &str) -> egui::Color32 {
+    let mut h: u64 = 0;
+    for b in path.bytes() {
+        h = h.wrapping_mul(31).wrapping_add(b as u64);
+    }
+    let n = (h % 8) as usize;
+    let rgb: [(u8, u8, u8); 8] = [(43, 35, 32), (31, 39, 51), (35, 42, 31), (42, 31, 46), (51, 38, 26), (31, 42, 46), (46, 31, 38), (38, 38, 43)];
+    egui::Color32::from_rgb(rgb[n].0, rgb[n].1, rgb[n].2)
+}
 
 #[cfg(windows)]
 type WebViewBox = wry::WebView;
@@ -613,51 +622,63 @@ impl App {
 
     fn item_cell(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, item: &Item) {
         ui.vertical(|ui| {
-            ui.set_width(132.0);
+            ui.set_width(150.0);
             let poster_url = item.poster.clone();
             let path = item.path.clone();
-            let resp = self.show_poster(ui, ctx, &poster_url, 132.0, 194.0);
+            // Póster 2:3 (150 x 225)
+            let resp = self.show_poster(ui, ctx, &poster_url, 150.0, 225.0);
+            let rect = resp.rect;
+            let p = ui.painter();
+            // Fondo sólido distinto por película
+            let bg = poster_bg(&path);
+            p.rect_filled(rect, 12.0, bg);
+            // Título dentro, arriba a la izquierda
+            let title_text = if item.title.chars().count() > 24 {
+                format!("{}…", item.title.chars().take(24).collect::<String>())
+            } else {
+                item.title.clone()
+            };
+            p.text(egui::pos2(rect.left() + 12.0, rect.top() + 12.0), egui::Align2::LEFT_TOP, title_text, egui::FontId::proportional(17.0), TEXT);
+            // Botón de play: círculo 36px, abajo a la izquierda 12px del borde
+            let hover = resp.hovered();
+            let play_fill = if hover { ACCENT } else { egui::Color32::WHITE };
+            let play_tri = if hover { TEXT } else { egui::Color32::BLACK };
+            let cx = rect.left() + 12.0 + 18.0;
+            let cy = rect.bottom() - 12.0 - 18.0;
+            p.circle_filled(egui::pos2(cx, cy), 18.0, play_fill);
+            p.text(egui::pos2(cx, cy), egui::Align2::CENTER_CENTER, "▶", egui::FontId::proportional(14.0), play_tri);
             if resp.clicked() {
                 let p = path.clone();
                 self.open_detail(&p);
             }
-            let title_text = if item.title.chars().count() > 40 {
-                format!("{}…", item.title.chars().take(40).collect::<String>())
-            } else {
-                item.title.clone()
-            };
-            if ui.add(egui::Button::new(egui::RichText::new(title_text).strong().size(13.5)).frame(false)).clicked() {
-                self.open_detail(&path);
-            }
-            let mut meta = String::new();
+            // Debajo del póster: estrella + nota (12px semibold) y idiomas en gris
+            let mut below = String::new();
             if let Some(r) = &item.rating {
-                meta.push_str(&format!("★ {} ", r));
+                below.push_str(&format!("★ {} ", r));
             }
             if !item.languages.is_empty() {
-                meta.push_str(&item.languages.join(" · "));
+                if !below.is_empty() { below.push_str(" · "); }
+                below.push_str(&item.languages.join(" · "));
             }
-            ui.label(egui::RichText::new(meta).color(MUTED).small());
-            if ui.add(egui::Button::new(egui::RichText::new("Ver").strong()).fill(ACCENT).min_size(egui::vec2(132.0, 28.0))).clicked() {
-                self.open_detail(&path);
+            if !below.is_empty() {
+                p.text(egui::pos2(rect.left() + 12.0, rect.bottom() + 6.0), egui::Align2::LEFT_TOP, below, egui::FontId::proportional(12.0), TEXT);
             }
         });
     }
 
     fn item_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, items: &[Item]) {
-        let per_row = ((ui.available_width() / 152.0) as usize).clamp(2, 8);
+        let per_row = ((ui.available_width() / 170.0) as usize).clamp(2, 8);
         for chunk in items.chunks(per_row) {
             ui.horizontal(|ui| {
                 for item in chunk {
                     let item = item.clone();
                     self.item_cell(ui, ctx, &item);
-                    ui.add_space(12.0);
+                    ui.add_space(20.0);
                 }
             });
-            ui.add_space(16.0);
+            ui.add_space(36.0);
         }
-    }
-
-    fn play_link(&mut self, link: &backend::Link) {
+    }\n    fn play_link(&mut self, link: &backend::Link) {
         if link.requires_captcha {
             if let Some(url) = &link.embed_url {
                 let referer = self
