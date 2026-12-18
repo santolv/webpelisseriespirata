@@ -1,3 +1,4 @@
+#![windows_subsystem = "windows"]
 // Nueva Web — app de escritorio Rust (egui, sin navegador ni servidor web).
 //
 // Una sola aplicación: la interfaz (egui) + la lógica de HDFull integrada
@@ -32,9 +33,12 @@ enum Req {
     Episodes(String, String),
     Direct(String),
     Report(String, String, String),
+    SetCredentials(String, String),
 }
 
 enum Resp {
+    Status(bool),
+    Credentials(Result<(), String>),
     Search(Result<(Vec<Section>, Vec<Item>), String>),
     Listing(Result<(String, Vec<Item>, bool), String>),
     Detail(Result<Detail, String>),
@@ -47,7 +51,8 @@ fn spawn_worker() -> (mpsc::Sender<Req>, mpsc::Receiver<Resp>) {
     let (tx, rx) = mpsc::channel::<Req>();
     let (rtx, rrx) = mpsc::channel::<Resp>();
     std::thread::spawn(move || {
-        let st = State::new();
+        let mut st = State::new();
+        let _ = rtx.send(Resp::Status(!st.username.is_empty() && !st.password.is_empty()));
         for req in rx {
             let resp = match req {
                 Req::Search(q) => Resp::Search(st.do_search_merged(&q)),
@@ -56,6 +61,7 @@ fn spawn_worker() -> (mpsc::Sender<Req>, mpsc::Receiver<Resp>) {
                 Req::Episodes(show, season) => Resp::Episodes(st.episodes(&show, &season)),
                 Req::Direct(url) => Resp::Direct(st.direct_media(&url)),
                 Req::Report(typ, id, problem) => Resp::Report(st.report(&typ, &id, &problem)),
+                Req::SetCredentials(user, pass) => Resp::Credentials(st.set_credentials(&user, &pass)),
             };
             if rtx.send(resp).is_err() {
                 break;
@@ -69,19 +75,77 @@ fn spawn_worker() -> (mpsc::Sender<Req>, mpsc::Receiver<Resp>) {
 // Pósters (descarga en segundo plano + caché de texturas)
 // ---------------------------------------------------------------------------
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(229, 9, 20);
+
+#[cfg(windows)]
+type WebViewBox = wry::WebView;
+#[cfg(not(windows))]
+type WebViewBox = ();
+
+#[cfg(windows)]
+mod w32 {
+    use std::ffi::c_void;
+    pub type HWND = *mut c_void;
+    extern "system" {
+        pub fn CreateWindowExW(ex_style: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: *mut c_void, inst: *mut c_void, param: *mut c_void) -> HWND;
+        pub fn DestroyWindow(hwnd: HWND) -> i32;
+        pub fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    pub const WS_CHILD: u32 = 0x4000_0000;
+    pub const WS_VISIBLE: u32 = 0x1000_0000;
+    pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+    pub const SWP_NOACTIVATE: u32 = 0x0010;
+    pub const SWP_SHOWWINDOW: u32 = 0x0040;
+}
+
+/// Comando sin ventana de consola en Windows (CREATE_NO_WINDOW).
+fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c
+}
+
+fn fanart_url(poster: &str) -> String {
+    if let Some(pos) = poster.find("/tthumb/") {
+        let after = &poster[pos + "/tthumb/".len()..];
+        if let Some(slash) = after.find('/') {
+            return format!("{}fanart/{}", &poster[..pos + 1], &after[slash + 1..]);
+        }
+    }
+    String::new()
+}
+
+fn get_top_hwnd(frame: &eframe::Frame) -> usize {
+    #[cfg(windows)]
+    {
+        use winit::raw_window_handle::HasWindowHandle;
+        if let Ok(handle) = frame.window_handle() {
+            if let winit::raw_window_handle::RawWindowHandle::Win32(w) = handle.as_raw() {
+                return w.hwnd.get() as usize;
+            }
+        }
+    }
+    0
+}
 
 fn fetch_poster_image(url: &str) -> Option<Arc<egui::ColorImage>> {
-    let bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let out = Command::new(bin)
-        .args(["-sS", "-L", "--max-time", "20", "-A", UA, url])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .user_agent(UA)
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .expect("reqwest client")
+    });
+    let bytes = client.get(url).header("Referer", "https://hdfull.love/").send().ok()?.bytes().ok()?;
+    if bytes.is_empty() {
         return None;
     }
-    let img = image::load_from_memory(&out.stdout).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width() as usize, rgba.height() as usize);
     Some(Arc::new(egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba.into_raw())))
@@ -107,6 +171,7 @@ enum View {
     Results,
     Listing,
     Detail,
+    Login,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,10 +215,40 @@ struct App {
     episodes_season: Option<i64>,
     report_for: Option<(String, String, String)>, // (tipo, id, etiqueta)
     report_text: String,
+    configured: bool,
+    player_path: Option<String>,
+    player_hwnd: usize,
+    player_child: Option<std::process::Child>,
+    player_rect: Option<egui::Rect>,
+    pending_embed: Option<String>,
+    pending_webview: Option<(String, String)>, // (embed_url, referer)
+    player_port: u16,
+    player_nonce: u64,
+    webview: Option<WebViewBox>,
+    webview_rect: Option<egui::Rect>,
+    top_hwnd: usize,
+    top_ppp: f32,
+    login_user: String,
+    login_pass: String,
+    remember_creds: bool,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = &cc.egui_ctx;
+        let mut style = egui::Style::default();
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        style.visuals.panel_fill = egui::Color32::from_rgb(11, 11, 15);
+        style.visuals.window_fill = egui::Color32::from_rgb(18, 18, 22);
+        style.visuals.extreme_bg_color = egui::Color32::from_rgb(24, 24, 28);
+        style.visuals.hyperlink_color = ACCENT;
+        style.visuals.selection.bg_fill = ACCENT;
+        style.visuals.selection.stroke.color = egui::Color32::WHITE;
+        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(24.0));
+        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
+        ctx.set_style(style);
         let (tx, rx) = spawn_worker();
         let (poster_tx, poster_rx) = mpsc::channel::<(String, Option<Arc<egui::ColorImage>>)>();
         App {
@@ -184,6 +279,22 @@ impl App {
             episodes_season: None,
             report_for: None,
             report_text: String::new(),
+            configured: false,
+            player_path: find_player(),
+            player_hwnd: 0,
+            player_child: None,
+            player_rect: None,
+            pending_embed: None,
+            pending_webview: None,
+            player_port: start_player_server(),
+            player_nonce: 0,
+            webview: None,
+            webview_rect: None,
+            top_hwnd: 0,
+            top_ppp: 1.0,
+            login_user: String::new(),
+            login_pass: String::new(),
+            remember_creds: false,
         }
     }
 
@@ -197,6 +308,7 @@ impl App {
     }
 
     fn submit_search(&mut self) {
+        self.stop_player();
         let q = self.query.trim().to_string();
         if q.chars().count() < 2 {
             self.status_msg = "Escribe al menos 2 caracteres".to_string();
@@ -205,7 +317,18 @@ impl App {
         self.send(Req::Search(q), "Buscando en HDFull…");
     }
 
+    fn submit_login(&mut self) {
+        let user = self.login_user.trim().to_string();
+        let pass = self.login_pass.clone();
+        if user.is_empty() || pass.is_empty() {
+            self.status_msg = "Escribe usuario y contraseña".to_string();
+            return;
+        }
+        self.send(Req::SetCredentials(user, pass), "Iniciando sesión…");
+    }
+
     fn open_detail(&mut self, path: &str) {
+        self.stop_player();
         if self.view != View::Detail {
             self.last_view = self.view;
         }
@@ -221,6 +344,32 @@ impl App {
         while let Ok(resp) = self.rx.try_recv() {
             self.pending = false;
             match resp {
+                Resp::Status(configured) => {
+                    self.configured = configured;
+                    if !configured && self.view == View::Home {
+                        self.view = View::Login;
+                    }
+                }
+                Resp::Credentials(Ok(())) => {
+                    self.configured = true;
+                    if self.remember_creds {
+                        if let Ok(exe) = std::env::current_exe() {
+                            if let Some(dir) = exe.parent() {
+                                let _ = std::fs::write(
+                                    dir.join(".env"),
+                                    format!("HDFULL_USER={}\nHDFULL_PASSWORD={}\n", self.login_user, self.login_pass),
+                                );
+                            }
+                        }
+                    }
+                    self.login_pass.clear();
+                    self.view = View::Home;
+                    self.last_view = View::Home;
+                    self.status_msg = "Sesión iniciada".to_string();
+                }
+                Resp::Credentials(Err(e)) => {
+                    self.status_msg = format!("No se pudo iniciar sesión: {}", e);
+                }
                 Resp::Search(Ok((sections, items))) => {
                     let q = self.query.trim().to_string();
                     self.results = Some((q, sections, items));
@@ -286,11 +435,8 @@ impl App {
                 }
                 Resp::Direct(Ok(src)) => match src {
                     Some(url) => {
-                        self.status_msg = "Reproduciendo con el reproductor del sistema…".to_string();
-                        if !play_in_player(&url) {
-                            open_external(&url);
-                            self.status_msg = "Sin mpv/VLC: se abre en el navegador".to_string();
-                        }
+                        self.pending_embed = Some(url);
+                        self.status_msg = "Cargando reproductor en la app…".to_string();
                     }
                     None => {
                         self.status_msg = "Este servidor no expone medio directo; se abre su reproductor web".to_string();
@@ -340,35 +486,333 @@ impl App {
         });
     }
 
-    fn show_poster(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, url: &str, width: f32, height: f32) {
+    fn show_backdrop(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, url: &str, width: f32, height: f32, title: &str, subtitle: Option<&str>) {
         self.ensure_poster(url);
-        let rect = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover()).0;
+        let (rect, _resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        let mut painted = false;
+        if let Some(tex) = self.textures.get(url) {
+            self.paint_cover(ui, tex.id(), egui::vec2(tex.size()[0] as f32, tex.size()[1] as f32), rect);
+            painted = true;
+        } else if let Some(Some(img)) = self.posters.get(url) {
+            let tex = ctx.load_texture(url.to_string(), (**img).clone(), egui::TextureOptions::default());
+            self.textures.insert(url.to_string(), tex);
+            if let Some(tex) = self.textures.get(url) {
+                self.paint_cover(ui, tex.id(), egui::vec2(tex.size()[0] as f32, tex.size()[1] as f32), rect);
+                painted = true;
+            }
+        }
+        if !painted {
+            ui.painter().rect_filled(rect, 8.0, egui::Color32::from_rgb(24, 24, 30));
+        }
+        // Oscurecer zona inferior y titular encima (estilo streaming)
+        let mid_top = rect.min.y + height * 0.45;
+        ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(rect.min.x, mid_top), rect.max), 0.0, egui::Color32::from_black_alpha(110));
+        let low_top = rect.min.y + height * 0.72;
+        ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(rect.min.x, low_top), rect.max), 0.0, egui::Color32::from_black_alpha(120));
+        if let Some(sub) = subtitle {
+            ui.painter().text(
+                egui::pos2(rect.min.x + 18.0, rect.max.y - 52.0),
+                egui::Align2::LEFT_BOTTOM,
+                sub,
+                egui::FontId::proportional(15.0),
+                egui::Color32::from_rgb(200, 205, 215),
+            );
+        }
+        ui.painter().text(
+            egui::pos2(rect.min.x + 18.0, rect.max.y - 14.0),
+            egui::Align2::LEFT_BOTTOM,
+            title,
+            egui::FontId::proportional(30.0),
+            egui::Color32::WHITE,
+        );
+    }
+
+    fn paint_cover(&self, ui: &egui::Ui, tex_id: egui::TextureId, tsize: egui::Vec2, rect: egui::Rect) {
+        let img_aspect = tsize.x / tsize.y.max(1.0);
+        let rect_aspect = rect.width() / rect.height().max(1.0);
+        let mut uv_min = egui::Pos2::ZERO;
+        let mut uv_max = egui::Pos2::new(1.0, 1.0);
+        if img_aspect > rect_aspect {
+            let vw = rect_aspect / img_aspect;
+            uv_min.x = (1.0 - vw) / 2.0;
+            uv_max.x = 1.0 - (1.0 - vw) / 2.0;
+        } else {
+            let vh = img_aspect / rect_aspect;
+            uv_min.y = (1.0 - vh) / 2.0;
+            uv_max.y = 1.0 - (1.0 - vh) / 2.0;
+        }
+        ui.painter().image(tex_id, rect, egui::Rect::from_min_max(uv_min, uv_max), egui::Color32::WHITE);
+    }
+
+    fn show_poster(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, url: &str, width: f32, height: f32) -> egui::Response {
+        self.ensure_poster(url);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
         if let Some(tex) = self.textures.get(url) {
             ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
-            return;
+            return resp;
         }
         if let Some(Some(img)) = self.posters.get(url) {
             let tex = ctx.load_texture(url.to_string(), (**img).clone(), egui::TextureOptions::default());
             self.textures.insert(url.to_string(), tex);
             if let Some(tex) = self.textures.get(url) {
                 ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
-                return;
+                return resp;
             }
         }
         ui.painter().rect_filled(rect, 6.0, egui::Color32::from_rgb(32, 40, 52));
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(16.0), egui::Color32::GRAY);
+        resp
+    }
+
+    fn item_cell(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, item: &Item) {
+        ui.vertical(|ui| {
+            ui.set_width(132.0);
+            let poster_url = item.poster.clone();
+            let path = item.path.clone();
+            let resp = self.show_poster(ui, ctx, &poster_url, 132.0, 194.0);
+            if resp.clicked() {
+                let p = path.clone();
+                self.open_detail(&p);
+            }
+            let title_text = if item.title.chars().count() > 40 {
+                format!("{}…", item.title.chars().take(40).collect::<String>())
+            } else {
+                item.title.clone()
+            };
+            if ui.add(egui::Button::new(egui::RichText::new(title_text).strong().size(13.5)).frame(false)).clicked() {
+                self.open_detail(&path);
+            }
+            let mut meta = String::new();
+            if let Some(r) = &item.rating {
+                meta.push_str(&format!("★ {} ", r));
+            }
+            if !item.languages.is_empty() {
+                meta.push_str(&item.languages.join(" · "));
+            }
+            ui.label(egui::RichText::new(meta).color(egui::Color32::GRAY).small());
+            if ui.add(egui::Button::new(egui::RichText::new("Ver").strong()).fill(ACCENT).min_size(egui::vec2(132.0, 28.0))).clicked() {
+                self.open_detail(&path);
+            }
+        });
+    }
+
+    fn item_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, items: &[Item]) {
+        let per_row = ((ui.available_width() / 152.0) as usize).clamp(2, 8);
+        for chunk in items.chunks(per_row) {
+            ui.horizontal(|ui| {
+                for item in chunk {
+                    let item = item.clone();
+                    self.item_cell(ui, ctx, &item);
+                    ui.add_space(12.0);
+                }
+            });
+            ui.add_space(16.0);
+        }
     }
 
     fn play_link(&mut self, link: &backend::Link) {
         if link.requires_captcha {
             if let Some(url) = &link.embed_url {
-                open_external(url);
-                self.status_msg = format!("{} pide su «No soy un robot» en su web (se abre en el navegador)", link.provider_name);
+                let referer = self
+                    .detail
+                    .as_ref()
+                    .map(|d| format!("https://hdfull.love{}", d.path))
+                    .unwrap_or_else(|| "https://hdfull.love/".to_string());
+                self.pending_webview = Some((url.clone(), referer));
+                self.status_msg = format!("Cargando {} en la app (resuelve su captcha ahí dentro)…", link.provider_name);
             }
             return;
         }
         if let Some(url) = &link.embed_url {
             self.send(Req::Direct(url.clone()), "Preparando reproducción directa…");
+        }
+    }
+
+    fn player_active(&self) -> bool {
+        self.player_child.is_some()
+    }
+
+    fn stop_player(&mut self) {
+        if let Some(mut child) = self.player_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        #[cfg(windows)]
+        if self.player_hwnd != 0 {
+            unsafe {
+                w32::DestroyWindow(self.player_hwnd as *mut std::ffi::c_void);
+            }
+        }
+        self.player_hwnd = 0;
+        self.pending_embed = None;
+        self.pending_webview = None;
+        self.webview = None;
+        self.webview_rect = None;
+        self.player_rect = None;
+    }
+
+    fn start_embedded(&mut self, url: &str) {
+        self.pending_embed = None;
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            if self.top_hwnd == 0 {
+                return;
+            }
+            let (x, y, w, h) = self
+                .player_rect
+                .map(|r| {
+                    (
+                        (r.min.x * self.top_ppp) as i32,
+                        (r.min.y * self.top_ppp) as i32,
+                        (r.width() * self.top_ppp) as i32,
+                        (r.height() * self.top_ppp) as i32,
+                    )
+                })
+                .unwrap_or((24, 200, 900, 506));
+            let class: Vec<u16> = "STATIC".encode_utf16().chain(std::iter::once(0)).collect();
+            let name: Vec<u16> = "".encode_utf16().chain(std::iter::once(0)).collect();
+            let hwnd = unsafe {
+                w32::CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    name.as_ptr(),
+                    w32::WS_CHILD | w32::WS_VISIBLE | w32::WS_CLIPSIBLINGS,
+                    x, y, w, h,
+                    self.top_hwnd as *mut c_void,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if hwnd.is_null() {
+                self.status_msg = "No se pudo incrustar el reproductor; se abre fuera".to_string();
+                if !play_in_player(url) {
+                    open_external(url);
+                }
+                return;
+            }
+            self.player_hwnd = hwnd as usize;
+            let Some(player) = self.player_path.clone() else {
+                unsafe {
+                    w32::DestroyWindow(hwnd);
+                }
+                self.player_hwnd = 0;
+                open_external(url);
+                self.status_msg = "Sin mpv/VLC instalado: se abre en el navegador".to_string();
+                return;
+            };
+            let spawned = hidden_command(&player)
+                .arg(format!("--wid={}", hwnd as isize))
+                .arg(url)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            match spawned {
+                Ok(child) => {
+                    self.player_child = Some(child);
+                    self.status_msg = "Reproduciendo en la app…".to_string();
+                }
+                Err(_) => {
+                    unsafe {
+                        w32::DestroyWindow(hwnd);
+                    }
+                    self.player_hwnd = 0;
+                    open_external(url);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if !play_in_player(url) {
+                open_external(url);
+            }
+        }
+    }
+
+    fn sync_player_window(&mut self) {
+        #[cfg(windows)]
+        if self.player_hwnd != 0 {
+            if let Some(r) = self.player_rect {
+                unsafe {
+                    w32::SetWindowPos(
+                        self.player_hwnd as *mut std::ffi::c_void,
+                        std::ptr::null_mut(),
+                        (r.min.x * self.top_ppp) as i32,
+                        (r.min.y * self.top_ppp) as i32,
+                        (r.width() * self.top_ppp) as i32,
+                        (r.height() * self.top_ppp) as i32,
+                        w32::SWP_NOACTIVATE | w32::SWP_SHOWWINDOW,
+                    );
+                }
+            }
+        }
+    }
+
+    fn start_embedded_webview(&mut self, frame: &eframe::Frame, url: &str, referer: &str) {
+        self.pending_webview = None;
+        #[cfg(windows)]
+        {
+            // PowVideo responde 403 Forbidden sin Referer, y la navegación
+            // top-level del WebView2 no lo propaga (WebResourceRequest lo
+            // ignora/recalcula). Se carga una página local servida por la
+            // propia app con el embed en un iframe: así el Referer del iframe
+            // sí viaja (igual que en la web, donde funciona).
+            let _ = referer;
+            self.player_nonce += 1;
+            let page_url = format!(
+                "http://127.0.0.1:{}/player?src={}&n={}",
+                self.player_port,
+                percent_encode(url),
+                self.player_nonce
+            );
+            if let Some(wv) = &self.webview {
+                let _ = wv.load_url(&page_url);
+                self.status_msg = "Cargando reproductor en la app…".to_string();
+                return;
+            }
+            let r = self
+                .player_rect
+                .unwrap_or_else(|| egui::Rect::from_min_size(egui::pos2(24.0, 200.0), egui::vec2(900.0, 506.0)));
+            let bounds = wry::Rect {
+                position: wry::dpi::LogicalPosition::new(r.min.x as i32, r.min.y as i32).into(),
+                size: wry::dpi::LogicalSize::new(r.width().max(1.0) as u32, r.height().max(1.0) as u32).into(),
+            };
+            match wry::WebViewBuilder::new()
+                .with_url(page_url.clone())
+                .with_autoplay(true)
+                .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Deny)
+                .with_bounds(bounds)
+                .build_as_child(frame)
+            {
+                Ok(wv) => {
+                    self.webview = Some(wv);
+                    self.webview_rect = Some(r);
+                    self.status_msg = "Reproduciendo en la app…".to_string();
+                }
+                Err(_) => {
+                    open_external(url);
+                    self.status_msg = "WebView2 no disponible; se abre en el navegador".to_string();
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = frame;
+            open_external(url);
+        }
+    }
+
+    fn sync_webview_bounds(&mut self) {
+        #[cfg(windows)]
+        if let (Some(wv), Some(r)) = (&self.webview, self.player_rect) {
+            if self.webview_rect != Some(r) {
+                let _ = wv.set_bounds(wry::Rect {
+                    position: wry::dpi::LogicalPosition::new(r.min.x as i32, r.min.y as i32).into(),
+                    size: wry::dpi::LogicalSize::new(r.width().max(1.0) as u32, r.height().max(1.0) as u32).into(),
+                });
+                self.webview_rect = Some(r);
+            }
         }
     }
 
@@ -406,29 +850,44 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll();
-        if self.pending {
+        self.top_hwnd = get_top_hwnd(frame);
+        self.top_ppp = ctx.pixels_per_point();
+        if self.pending_embed.is_some() {
+            let url = self.pending_embed.clone().unwrap();
+            self.start_embedded(&url);
+        }
+        if self.pending_webview.is_some() {
+            let (url, referer) = self.pending_webview.clone().unwrap();
+            self.start_embedded_webview(frame, &url, &referer);
+        }
+        if self.pending || self.player_active() || self.webview.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+        egui::TopBottomPanel::top("header")
+            .frame(egui::Frame::default().fill(egui::Color32::from_rgb(8, 8, 10)).inner_margin(egui::Margin::same(12)))
+            .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("NuevaWeb").strong().size(18.0));
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(380.0).hint_text("Buscar películas y series…"));
+                ui.label(egui::RichText::new("Nueva").strong().size(20.0).color(egui::Color32::WHITE));
+                ui.label(egui::RichText::new("Web").strong().size(20.0).color(ACCENT));
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(420.0).hint_text("Buscar películas y series…"));
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Buscar").clicked() || enter {
+                if ui.add(egui::Button::new(egui::RichText::new("Buscar").strong()).fill(ACCENT)).clicked() || enter {
                     self.submit_search();
                 }
                 ui.separator();
                 let inicio = ui.selectable_label(self.nav == Nav::Inicio, "Inicio");
                 if inicio.clicked() {
+                    self.stop_player();
                     self.nav = Nav::Inicio;
                     self.scope = Scope::All;
                     self.view = View::Home;
                 }
                 let pelis = ui.selectable_label(self.nav == Nav::Peliculas, "Películas");
                 if pelis.clicked() {
+                    self.stop_player();
                     self.nav = Nav::Peliculas;
                     self.scope = Scope::Movie;
                     self.listing_key = "peliculas".to_string();
@@ -437,11 +896,16 @@ impl eframe::App for App {
                 }
                 let series = ui.selectable_label(self.nav == Nav::Series, "Series");
                 if series.clicked() {
+                    self.stop_player();
                     self.nav = Nav::Series;
                     self.scope = Scope::Serie;
                     self.listing_key = "series".to_string();
                     self.listing_page = 1;
                     self.send(Req::Listing("series".to_string(), 1), "Cargando Series…");
+                }
+                let cuenta_label = if self.configured { "Cuenta" } else { "⚠ Cuenta" };
+                if ui.button(cuenta_label).clicked() {
+                    self.view = View::Login;
                 }
                 if self.pending {
                     ui.spinner();
@@ -460,19 +924,45 @@ impl eframe::App for App {
                 });
             }
             if !self.status_msg.is_empty() {
-                ui.label(egui::RichText::new(&self.status_msg).color(egui::Color32::GRAY).small());
+                let is_error = self.status_msg.contains("Error") || self.status_msg.contains("No se pudo");
+                let color = if is_error { egui::Color32::from_rgb(255, 138, 131) } else { egui::Color32::GRAY };
+                ui.label(egui::RichText::new(&self.status_msg).color(color).small());
             }
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 match self.view {
-                    View::Home => {
-                        ui.add_space(48.0);
+                    View::Login => {
+                        ui.add_space(56.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new("¿Qué quieres ver?").strong().size(28.0));
-                            ui.label("Busca como en la web original: los resultados y los vídeos vienen en vivo de HDFull, sin navegador.");
-                            ui.add_space(12.0);
+                            ui.label(egui::RichText::new("Iniciar sesión en HDFull").strong().size(24.0));
+                            ui.add_space(6.0);
+                            ui.add(egui::Label::new(egui::RichText::new("Introduce tu usuario y contraseña. Quedan en memoria en esta sesión (o en .env si marcas guardar). También puedes definir HDFULL_USER/HDFULL_PASSWORD o un .env junto a la app.").color(egui::Color32::GRAY)).wrap_mode(egui::TextWrapMode::Wrap));
+                            ui.add_space(14.0);
+                            ui.label("Usuario");
+                            let _r_user = ui.add(egui::TextEdit::singleline(&mut self.login_user).desired_width(320.0));
+                            ui.label("Contraseña");
+                            let r_pass = ui.add(egui::TextEdit::singleline(&mut self.login_pass).password(true).desired_width(320.0));
+                            let enter = r_pass.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.add_space(8.0);
+                            ui.checkbox(&mut self.remember_creds, "Guardar en .env junto a la app (texto plano)");
+                            ui.add_space(6.0);
+                            if ui.add(egui::Button::new(egui::RichText::new("Entrar").strong()).fill(ACCENT)).clicked() || enter {
+                                self.submit_login();
+                            }
+                            if self.configured && ui.button("Cancelar").clicked() {
+                                self.view = View::Home;
+                            }
+                        });
+                    }
+                    View::Home => {
+                        ui.add_space(72.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new("¿Qué quieres ver?").strong().size(34.0));
+                            ui.add_space(6.0);
+                            ui.add(egui::Label::new(egui::RichText::new("Busca como en la web original: los resultados y los vídeos vienen en vivo de HDFull, sin navegador.").color(egui::Color32::GRAY)).wrap_mode(egui::TextWrapMode::Wrap));
+                            ui.add_space(18.0);
                             ui.horizontal(|ui| {
                                 for q in ["Greyhound", "spider-man", "La que se avecina"] {
                                     if ui.button(q).clicked() {
@@ -483,6 +973,8 @@ impl eframe::App for App {
                                     }
                                 }
                             });
+                            ui.add_space(20.0);
+                            ui.label(egui::RichText::new("🔎 Búsqueda en vivo · 🎬 Películas y Series · ▶ Vídeo directo sin captcha cuando el servidor lo permite").color(egui::Color32::GRAY).small());
                         });
                     }
                     View::Results => {
@@ -504,12 +996,10 @@ impl eframe::App for App {
                                     }
                                 }
                                 any = true;
-                                ui.label(egui::RichText::new(&section.heading).strong().size(15.0));
+                                ui.label(egui::RichText::new(&section.heading).strong().size(17.0));
                                 ui.separator();
-                                for item in &section.items {
-                                    let item = item.clone();
-                                    self.render_item_row(ui, ctx, &item);
-                                }
+                                let items = section.items.clone();
+                                self.item_grid(ui, ctx, &items);
                                 ui.add_space(10.0);
                             }
                             if !any {
@@ -518,17 +1008,16 @@ impl eframe::App for App {
                         }
                     }
                     View::Listing => {
-                        ui.label(egui::RichText::new(&self.listing_title.clone()).strong().size(17.0));
+                        ui.label(egui::RichText::new(&self.listing_title.clone()).strong().size(19.0));
                         ui.separator();
                         let items = self.listing_items.clone();
-                        for item in &items {
-                            let item = item.clone();
-                            self.render_item_row(ui, ctx, &item);
-                        }
+                        self.item_grid(ui, ctx, &items);
                         if items.is_empty() && !self.pending {
-                            ui.label("Sin resultados en este apartado.");
+                            ui.vertical_centered(|ui| {
+                                ui.label(egui::RichText::new("Sin resultados en este apartado.").color(egui::Color32::GRAY));
+                            });
                         }
-                        if self.listing_has_next && ui.button("Ver más").clicked() {
+                        if self.listing_has_next && ui.add(egui::Button::new(egui::RichText::new("Ver más").strong()).fill(ACCENT)).clicked() {
                             self.listing_page += 1;
                             let key = self.listing_key.clone();
                             let page = self.listing_page;
@@ -537,10 +1026,16 @@ impl eframe::App for App {
                     }
                     View::Detail => {
                         if ui.button("← Volver").clicked() {
+                            self.stop_player();
                             self.view = if self.last_view == View::Detail { View::Home } else { self.last_view };
                         }
                         if self.detail.is_none() {
-                            ui.label("Cargando ficha…");
+                            ui.add_space(48.0);
+                            ui.vertical_centered(|ui| {
+                                ui.spinner();
+                                ui.add_space(10.0);
+                                ui.label(egui::RichText::new("Cargando ficha…").color(egui::Color32::GRAY));
+                            });
                         } else {
                             self.render_detail(ui, ctx);
                         }
@@ -579,38 +1074,98 @@ impl App {
         let has_trailer = d.trailer_embed.is_some();
         let has_streams = d.links.iter().any(|l| l.typ == "s");
         let has_downloads = d.links.iter().any(|l| l.typ == "d");
+        let best_idx: Option<usize> = d.links.iter().enumerate()
+            .filter(|(_, l)| l.typ == "s")
+            .min_by_key(|(_, l)| {
+                let prio = match l.provider_name.as_str() {
+                    "vidmoly.me" => 0, "streamtape.com" => 1, "mixdrop.bz" => 2, "vidoza.net" => 3,
+                    "upstream.to" => 4, "cloudvideo.tv" => 5, "gamovideo.com" => 6, "waaw.tv" => 7,
+                    "powvideo.org" => 8, "streamplay.to" => 9, _ => 5,
+                };
+                (l.requires_captcha, prio)
+            })
+            .map(|(i, _)| i);
+
+        // Hero estilo streaming: backdrop (fanart) + título y botón reproducir
+        if !poster.is_empty() {
+            let fanart = fanart_url(&poster);
+            let hero_url = if fanart.is_empty() { poster.clone() } else { fanart };
+            let width = ui.available_width();
+            let height = (width * 9.0 / 16.0).clamp(180.0, 340.0);
+            self.show_backdrop(ui, ctx, &hero_url, width, height, &title, subtitle.as_deref());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if let Some(idx) = best_idx {
+                    if ui.add(egui::Button::new(egui::RichText::new("▶ Reproducir").strong()).fill(ACCENT).min_size(egui::vec2(170.0, 38.0))).clicked() {
+                        let link = self.detail.as_ref().unwrap().links[idx].clone();
+                        self.play_link(&link);
+                    }
+                }
+                if has_trailer && ui.button("Tráiler").clicked() {
+                    self.tab = DetailTab::Trailer;
+                }
+            });
+            ui.add_space(10.0);
+        }
+
+        // Área del reproductor incrustado (mpv con --wid sobre ventana hija)
+        if self.player_active() || self.pending_embed.is_some() || self.pending_webview.is_some() || self.webview.is_some() {
+            let width = ui.available_width();
+            let height = (width * 9.0 / 16.0).clamp(200.0, 520.0);
+            let (prect, _presp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+            self.player_rect = Some(prect);
+            self.sync_player_window();
+            self.sync_webview_bounds();
+            ui.add_space(10.0);
+        } else {
+            self.player_rect = None;
+        }
 
         ui.horizontal_top(|ui| {
             self.show_poster(ui, ctx, &poster, 170.0, 250.0);
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new(&title).strong().size(22.0));
-                if let Some(sub) = &subtitle {
-                    ui.label(egui::RichText::new(sub).color(egui::Color32::GRAY));
+                if poster.is_empty() {
+                    ui.label(egui::RichText::new(&title).strong().size(27.0));
+                    if let Some(sub) = &subtitle {
+                        ui.label(egui::RichText::new(sub).color(egui::Color32::GRAY).italics());
+                    }
                 }
+                ui.add_space(4.0);
+                let meta_row = |ui: &mut egui::Ui, label: &str, value: String| {
+                    if value.is_empty() {
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(label).color(egui::Color32::GRAY));
+                        ui.label(egui::RichText::new(value).strong());
+                    });
+                };
                 if let Some(y) = year {
-                    ui.label(format!("Año: {}", y));
+                    meta_row(ui, "Año:", y.to_string());
                 }
                 if let Some(r) = imdb_rating {
-                    let mut text = format!("IMDB: ★ {:.1}", r);
+                    let mut text = format!("★ {:.1}", r);
                     if let Some(id) = &imdb_id {
                         text.push_str(&format!(" (tt{})", id.trim_start_matches("tt")));
                     }
-                    ui.label(text);
+                    meta_row(ui, "IMDB:", text);
                 }
                 if !genres.is_empty() {
-                    ui.label(format!("Género: {}", genres));
+                    meta_row(ui, "Género:", genres.clone());
                 }
                 if !directors.is_empty() {
-                    ui.label(format!("Director: {}", directors));
+                    meta_row(ui, "Director:", directors.clone());
                 }
                 if let Some(s) = &status {
-                    ui.label(format!("Estado: {}", s));
+                    meta_row(ui, "Estado:", s.clone());
                 }
                 if !actors.is_empty() {
-                    ui.add(egui::Label::new(format!("Elenco: {}", actors)).wrap_mode(egui::TextWrapMode::Wrap));
+                    ui.add(egui::Label::new(egui::RichText::new(format!("Elenco: {}", actors)).color(egui::Color32::from_rgb(200, 210, 220))).wrap_mode(egui::TextWrapMode::Wrap));
                 }
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(&description).wrap_mode(egui::TextWrapMode::Wrap));
+                ui.add_space(8.0);
+                ui.group(|ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&description).color(egui::Color32::from_rgb(210, 218, 228))).wrap_mode(egui::TextWrapMode::Wrap));
+                });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if let Some(id) = &imdb_id {
@@ -840,6 +1395,7 @@ impl App {
         }
         for link in &links {
             let link = link.clone();
+            ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("[{}]", link.lang));
                 ui.label(format!("{} · {}", link.lang_label, link.provider_name));
@@ -860,7 +1416,7 @@ impl App {
                         open_external(&link.ext_url);
                     }
                     let play_label = if type_key == "s" { "▶ Ver" } else { "Abrir" };
-                    if ui.button(play_label).clicked() {
+                    if ui.add(egui::Button::new(egui::RichText::new(play_label).strong()).fill(ACCENT)).clicked() {
                         if type_key == "s" {
                             self.play_link(&link);
                         } else if let Some(url) = &link.watch_url {
@@ -869,7 +1425,8 @@ impl App {
                     }
                 });
             });
-            ui.separator();
+            });
+            ui.add_space(6.0);
         }
     }
 }
@@ -877,12 +1434,95 @@ impl App {
 // ---------------------------------------------------------------------------
 // Reproductor externo (mpv) y apertura en navegador (fallback)
 // ---------------------------------------------------------------------------
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Mini servidor loopback de la propia app: sirve la página con el embed en
+/// un iframe para que la petición a PowVideo lleve Referer (sin él, 403).
+fn start_player_server() -> u16 {
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
+        Ok(l) => l,
+        Err(_) => return 0,
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = if path.starts_with("/player") {
+                    let src = path
+                        .split("src=")
+                        .nth(1)
+                        .map(|rest| rest.split('&').next().unwrap_or(""))
+                        .map(|v| percent_decode(v))
+                        .unwrap_or_default();
+                    let esc = src.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+                    let page = format!(
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000}}iframe{{width:100%;height:100%;border:0;display:block}}</style></head><body><iframe src=\"{}\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe></body></html>",
+                        esc
+                    );
+                    ("200 OK", page)
+                } else if path.starts_with("/favicon") {
+                    ("204 No Content", String::new())
+                } else {
+                    ("404 Not Found", "not found".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+    port
+}
+
 fn find_player() -> Option<String> {
     let mut cands: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             cands.push(dir.join("tools").join("mpv").join("mpv.exe"));
             cands.push(dir.join("mpv.exe"));
+            cands.push(dir.join("../../../tools/mpv/mpv.exe"));
         }
     }
     for p in [std::path::PathBuf::from("tools/mpv/mpv.exe"), std::path::PathBuf::from("mpv")] {
@@ -894,7 +1534,7 @@ fn find_player() -> Option<String> {
         }
     }
     for name in ["mpv", "vlc"] {
-        if Command::new(name).arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
+        if hidden_command(name).arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
             return Some(name.to_string());
         }
     }
@@ -903,7 +1543,7 @@ fn find_player() -> Option<String> {
 
 fn play_in_player(url: &str) -> bool {
     let Some(player) = find_player() else { return false };
-    let _ = Command::new(&player)
+    let _ = hidden_command(&player)
         .arg(url)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -913,7 +1553,7 @@ fn play_in_player(url: &str) -> bool {
 
 fn open_external(url: &str) {
     if cfg!(windows) {
-        let _ = Command::new("rundll32")
+        let _ = hidden_command("rundll32")
             .arg("url.dll,FileProtocolHandler")
             .arg(url)
             .stdout(std::process::Stdio::null())
@@ -930,38 +1570,61 @@ fn open_external(url: &str) {
 // main
 // ---------------------------------------------------------------------------
 fn selftest() -> i32 {
-    let st = State::new();
-    if st.username.is_empty() || st.password.is_empty() {
-        println!("SELFTEST FAIL: faltan HDFULL_USER/HDFULL_PASSWORD");
-        return 1;
+    // Sin subsistema de consola (windows): adjuntarse a la consola del padre
+    // solo para este modo y dejar copia en selftest.log junto al ejecutable.
+    #[cfg(windows)]
+    unsafe {
+        extern "system" {
+            fn AttachConsole(pid: u32) -> i32;
+        }
+        AttachConsole(u32::MAX);
     }
-    match st.do_search_merged("Greyhound") {
-        Ok((sections, items)) => {
-            println!("search Greyhound: secciones={} items={}", sections.len(), items.len());
-            if items.is_empty() {
-                println!("SELFTEST FAIL: sin resultados");
-                return 1;
+    let mut log = String::new();
+    let st = State::new();
+    let mut code = 0;
+    if st.username.is_empty() || st.password.is_empty() {
+        log.push_str("SELFTEST FAIL: faltan HDFULL_USER/HDFULL_PASSWORD\n");
+        code = 1;
+    }
+    if code == 0 {
+        match st.do_search_merged("Greyhound") {
+            Ok((sections, items)) => {
+                log.push_str(&format!("search Greyhound: secciones={} items={}\n", sections.len(), items.len()));
+                if items.is_empty() {
+                    log.push_str("SELFTEST FAIL: sin resultados\n");
+                    code = 1;
+                }
+            }
+            Err(e) => {
+                log.push_str(&format!("SELFTEST FAIL search: {}\n", e));
+                code = 1;
             }
         }
-        Err(e) => {
-            println!("SELFTEST FAIL search: {}", e);
-            return 1;
+    }
+    if code == 0 {
+        match st.detail("/pelicula/greyhound") {
+            Ok(d) => log.push_str(&format!("detail: {} enlaces={} proveedores={}\n", d.title, d.links.len(), d.links.iter().map(|l| l.provider_name.as_str()).collect::<Vec<_>>().join(","))),
+            Err(e) => {
+                log.push_str(&format!("SELFTEST FAIL detail: {}\n", e));
+                code = 1;
+            }
         }
     }
-    match st.detail("/pelicula/greyhound") {
-        Ok(d) => println!("detail: {} enlaces={} proveedores={}", d.title, d.links.len(), d.links.iter().map(|l| l.provider_name.as_str()).collect::<Vec<_>>().join(",")),
-        Err(e) => {
-            println!("SELFTEST FAIL detail: {}", e);
-            return 1;
+    if code == 0 {
+        match st.direct_media("https://vidmoly.biz/embed-gmklghlqc4rd-920x560.html") {
+            Ok(Some(src)) => log.push_str(&format!("direct: {}\n", &src[..src.len().min(90)])),
+            Ok(None) => log.push_str("direct: sin medio (captcha o sin fuente)\n"),
+            Err(e) => log.push_str(&format!("direct error: {}\n", e)),
         }
     }
-    match st.direct_media("https://vidmoly.biz/embed-gmklghlqc4rd-920x560.html") {
-        Ok(Some(src)) => println!("direct: {}", &src[..src.len().min(90)]),
-        Ok(None) => println!("direct: sin medio (captcha o sin fuente)"),
-        Err(e) => println!("direct error: {}", e),
+    log.push_str(if code == 0 { "SELFTEST OK\n" } else { "SELFTEST FAIL\n" });
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let _ = std::fs::write(dir.join("selftest.log"), &log);
+        }
     }
-    println!("SELFTEST OK");
-    0
+    print!("{}", log);
+    code
 }
 
 fn main() {
@@ -969,12 +1632,12 @@ fn main() {
         std::process::exit(selftest());
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 800.0]).with_title("Nueva Web"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 850.0]).with_min_inner_size([900.0, 600.0]).with_title("Nueva Web"),
         ..Default::default()
     };
     let _ = eframe::run_native(
         "Nueva Web",
         options,
-        Box::new(|_cc| Ok(Box::new(App::new()))),
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
     );
 }

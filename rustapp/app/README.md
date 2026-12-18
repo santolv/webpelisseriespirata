@@ -21,17 +21,22 @@ nueva-web-rust/
    ```
 2. Doble clic en `nueva-web-app.exe`.
 
-Necesitas `curl` en el sistema (Windows 10/11 ya lo trae como `curl.exe`):
-la app hace las peticiones a HDFull con curl y cookies, igual que los
-backends web, porque HDFull bloquea a otros clientes HTTP.
+La app hace las peticiones a HDFull **desde dentro** con reqwest (cookies en
+memoria, sin procesos externos ni ventanas de consola). Verificado que
+reqwest con TLS de Windows pasa el filtro de HDFull que bloqueaba a `fetch`
+de Node.
 
 ## Vídeo
 
 - **Directo** (Vidmoly, Streamtape…): la app extrae el m3u8/mp4 y lo abre
   con el mpv incluido (`tools/mpv/mpv.exe` junto al exe; también busca
   `mpv`/`vlc` instalados). Sin popups ni captcha.
-- **Captcha** (PowVideo/Streamplay): su embed exige el «No soy un robot» de
-  Google en su propia web; se abre en el navegador por defecto.
+- **Captcha** (PowVideo/Streamplay): su embed exige resolver el «No soy un
+  robot» de Google (lo verifica su servidor; no hay ruta directa al medio sin
+  token válido — verificado). Se reproduce **incrustado en la propia app** con
+  WebView2 (`WebView2Loader.dll` x64 junto al exe; requiere el runtime
+  Evergreen de WebView2, presente en Windows 11): resuelves el captcha dentro
+  de la ventana y el vídeo carga ahí mismo, sin salir al navegador.
 - **Tráiler**: se abre con el reproductor si puede (YouTube necesita
   yt-dlp; si no, el navegador).
 
@@ -47,5 +52,6 @@ cargo build --release --manifest-path app/Cargo.toml
 Solo compila aquí: `nueva-web-app.exe --selftest` (prueba el backend sin
 abrir la ventana: login, buscador, ficha y extracción directa).
 
-Framework: **egui/eframe** (Rust puro, OpenGL, sin webview — por eso no
-hay navegador de por medio ni consumo de navegador).
+Framework: **egui/eframe** (Rust puro, OpenGL), con WebView2 incrustado solo
+para los embeds con captcha. Sin servidor web, sin Node y sin procesos
+externos para las peticiones (solo mpv para el vídeo directo).

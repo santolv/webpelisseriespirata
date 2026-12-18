@@ -33,6 +33,7 @@ pub(crate) struct State {
     pub(crate) password: String,
     inner: Mutex<Inner>,
     login_lock: Mutex<()>,
+    http: reqwest::blocking::Client,
 }
 fn load_dotenv() {
     // Carga .env (raíz del repo) sin pisar variables ya definidas en el entorno.
@@ -104,6 +105,12 @@ impl State {
                 .unwrap_or_default(),
             inner: Mutex::new(Inner { logged_in: false }),
             login_lock: Mutex::new(()),
+            http: reqwest::blocking::Client::builder()
+                .user_agent(UA)
+                .cookie_store(true)
+                .timeout(std::time::Duration::from_secs(40))
+                .build()
+                .expect("reqwest client"),
         }
     }
     fn is_logged_in(&self) -> bool {
@@ -114,26 +121,16 @@ impl State {
             g.logged_in = v;
         }
     }
-    fn curl(&self, args: &[&str]) -> Result<String, String> {
-        let (bin, ver) = curl_bin_and_ver();
-        let jar = self.jar.to_string_lossy().into_owned();
-        let mut full: Vec<&str> = vec!["-sS", "-L", "--compressed", ver, "--max-time", "40", "-A", UA, "-c", &jar, "-b", &jar];
-        full.extend_from_slice(args);
-        let out = Command::new(bin).args(&full).output().map_err(|e| format!("curl falló: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("curl falló: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    // Transporte HTTP interno (reqwest): mismo contrato que el antiguo
+    // curl() por argumentos (-X, -H, --data-urlencode, URL), pero dentro del
+    // proceso: sin subprocesos, sin ventanas de consola y con cookies en
+    // memoria. Verificado contra HDFull (login/buscar/episodios OK con
+    // native-tls/Schannel; a diferencia de fetch de Node, la huella pasa).
+    fn http_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        http_bytes_with(&self.http, args)
     }
-    fn curl_plain(args: &[&str]) -> Result<String, String> {
-        let (bin, ver) = curl_bin_and_ver();
-        let mut full: Vec<&str> = vec!["-sS", "-L", "--compressed", ver, "--max-time", "40", "-A", UA];
-        full.extend_from_slice(args);
-        let out = Command::new(bin).args(&full).output().map_err(|e| format!("curl falló: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("curl falló: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    fn curl(&self, args: &[&str]) -> Result<String, String> {
+        Ok(String::from_utf8_lossy(&self.http_bytes(args)?).into_owned())
     }
     fn ensure_login(&self, force: bool) -> Result<(), String> {
         if !force && self.is_logged_in() {
@@ -1619,7 +1616,7 @@ fn direct_route(st: &State, embed_url: &str) -> Result<(u16, String, String), St
     if host.is_empty() || !ALLOWED.contains(&host) {
         return Ok((400, "application/json; charset=utf-8".into(), err_json("Proveedor no permitido")));
     }
-    let html = State::curl_plain(&[
+    let html = st.curl(&[
         "-H", "Referer: https://hdfull.love/",
         embed_url,
     ])?;
@@ -1791,12 +1788,77 @@ pub(crate) fn parse_episodes(raw: &str) -> Vec<Episode> {
     out
 }
 
+fn http_bytes_with(client: &reqwest::blocking::Client, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut method = reqwest::Method::GET;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut url: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "-X" => {
+                if let Some(m) = args.get(i + 1) {
+                    method = match *m {
+                        "POST" => reqwest::Method::POST,
+                        "HEAD" => reqwest::Method::HEAD,
+                        _ => reqwest::Method::GET,
+                    };
+                }
+                i += 2;
+            }
+            "-H" => {
+                if let Some(h) = args.get(i + 1) {
+                    if let Some((k, v)) = h.split_once(':') {
+                        headers.push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                }
+                i += 2;
+            }
+            "--data-urlencode" => {
+                if let Some(f) = args.get(i + 1) {
+                    if let Some((k, v)) = f.split_once('=') {
+                        fields.push((k.to_string(), v.to_string()));
+                    }
+                }
+                i += 2;
+            }
+            "-A" | "--max-time" => {
+                i += 2;
+            }
+            other if other.starts_with("http") => {
+                url = Some(other.to_string());
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    let url = url.ok_or_else(|| "sin URL".to_string())?;
+    let mut req = client.request(method, &url);
+    for (k, v) in &headers {
+        if k.eq_ignore_ascii_case("content-type") && !fields.is_empty() {
+            continue;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if !fields.is_empty() {
+        req = req.form(&fields);
+    }
+    let resp = req.send().map_err(|e| format!("petición falló: {e}"))?;
+    Ok(resp.bytes().map_err(|e| e.to_string())?.to_vec())
+}
+
 fn curl_plain_bytes(args: &[&str]) -> Option<Vec<u8>> {
-    let (bin, ver) = curl_bin_and_ver();
-    let mut full: Vec<&str> = vec!["-sS", "-L", "--compressed", ver, "--max-time", "40", "-A", UA];
-    full.extend_from_slice(args);
-    let out = Command::new(bin).args(&full).output().ok()?;
-    if out.status.success() { Some(out.stdout) } else { None }
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .user_agent(UA)
+            .timeout(std::time::Duration::from_secs(40))
+            .build()
+            .expect("reqwest client")
+    });
+    http_bytes_with(client, args).ok()
 }
 
 impl State {
@@ -1857,6 +1919,14 @@ impl State {
             self.post_form("/ajax/reportmovie.php", &[("movie", id), ("link", id), ("problem", &problem)], "/")?;
         }
         Ok(())
+    }
+
+    pub(crate) fn set_credentials(&mut self, user: &str, pass: &str) -> Result<(), String> {
+        // El State vive solo en el hilo worker de la GUI (acceso exclusivo).
+        self.username = user.to_string();
+        self.password = pass.to_string();
+        self.set_logged_in(false);
+        self.ensure_login(true)
     }
 
     pub(crate) fn fetch_bytes(&self, url: &str) -> Option<Vec<u8>> {

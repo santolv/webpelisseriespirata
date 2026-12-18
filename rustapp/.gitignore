@@ -2,4 +2,6 @@
 backend/target/
 app/target/
 *.exe
+WebView2Loader.dll
+*.WebView2/
 tools/
