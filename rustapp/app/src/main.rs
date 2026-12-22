@@ -197,6 +197,7 @@ struct CapturedDirect {
     referer: String,
     ua: String,
     cookie: String,
+    prio: u8,
 }
 
 #[cfg(windows)]
@@ -262,7 +263,21 @@ fn register_powvideo_capture(wv: &wry::WebView, cap: &std::sync::Arc<std::sync::
         }
         let path = uri.split('?').next().unwrap_or("").split('#').next().unwrap_or("");
         let lp = path.to_lowercase();
-        if !(lp.ends_with(".m3u8") || lp.ends_with(".mp4")) {
+        // Prioridad: manifiesto HLS (.m3u8) > manifiesto DASH (.mpd) >
+        // .mp4 progresivo. Los segmentos-init de DASH (init-*.mp4) NO valen
+        // solos: mpv los toca y sale al instante (visto en log).
+        let base = lp.rsplit('/').next().unwrap_or("");
+        let is_init = base.starts_with("init-") || base.starts_with("init.") || lp.contains("/init-") || lp.contains("/init_");
+        let prio: u8 = if lp.ends_with(".m3u8") {
+            3
+        } else if lp.ends_with(".mpd") {
+            2
+        } else if lp.ends_with(".mp4") && !is_init {
+            1
+        } else {
+            0
+        };
+        if prio == 0 {
             let low_uri = uri.to_lowercase();
             let host = uri.split('/').nth(2).unwrap_or("");
             let diag_host = host.contains("powvideo") || host.contains("streamplay");
@@ -297,8 +312,12 @@ fn register_powvideo_capture(wv: &wry::WebView, cap: &std::sync::Arc<std::sync::
             }
         }
         if let Ok(mut g) = cap2.lock() {
-            if g.is_none() {
-                *g = Some(CapturedDirect { url: uri, referer, ua, cookie });
+            let replace = match &*g {
+                None => true,
+                Some(old) => prio > old.prio,
+            };
+            if replace {
+                *g = Some(CapturedDirect { url: uri, referer, ua, cookie, prio });
             }
         }
         Ok(())
@@ -511,7 +530,7 @@ fn find_webview_widget(top_hwnd: usize) -> usize {
                     g.push(cls.clone());
                 }
             }
-            if cls == "Chrome_WidgetWin_1" && FOUND1.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            if (cls == "Chrome_WidgetWin_1" || cls == "WRY_WEBVIEW") && FOUND1.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 FOUND1.store(hwnd as usize, std::sync::atomic::Ordering::SeqCst);
             } else if cls == "Chrome_WidgetWin_0" && FOUND0.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 FOUND0.store(hwnd as usize, std::sync::atomic::Ordering::SeqCst);
@@ -530,8 +549,11 @@ fn find_webview_widget(top_hwnd: usize) -> usize {
     let w1 = FOUND1.load(std::sync::atomic::Ordering::SeqCst);
     let found = if w1 != 0 { w1 } else { FOUND0.load(std::sync::atomic::Ordering::SeqCst) };
     if found == 0 {
-        if let Ok(g) = NAMES.lock() {
-            log_dbg(&format!("webview widgets hijos (sin Chrome_WidgetWin): {}", g.join(",")));
+        static DIAGW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if DIAGW.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 {
+            if let Ok(g) = NAMES.lock() {
+                log_dbg(&format!("webview widgets hijos (sin Chrome_WidgetWin): {}", g.join(",")));
+            }
         }
     }
     found
