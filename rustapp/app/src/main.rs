@@ -3684,6 +3684,8 @@ struct RenderTestApp {
     shot_path: String,
     shot_requested: bool,
     shot_saved: bool,
+    seek_to: Option<f64>,
+    seek_sent: bool,
     finished: bool,
 }
 
@@ -3756,6 +3758,13 @@ impl eframe::App for RenderTestApp {
                 }
             }
         }
+        if let Some(p) = &self.player {
+            if !self.seek_sent && self.seek_to.is_some() && self.time >= 2.0 {
+                let t = self.seek_to.unwrap();
+                p.exec_json(&format!("{{\"command\":[\"seek\",{:.3},\"absolute\"]}}", t));
+                self.seek_sent = true;
+            }
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::default().fill(egui::Color32::BLACK))
             .show(ctx, |ui| {
@@ -3780,7 +3789,7 @@ impl eframe::App for RenderTestApp {
             self.shot_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
-        if !self.finished && self.start.elapsed() >= Duration::from_secs(12) {
+        if !self.finished && self.start.elapsed() >= Duration::from_secs(70) {
             self.finished = true;
             let frames = self.frames.load(std::sync::atomic::Ordering::Relaxed);
             let msg = format!(
@@ -3796,7 +3805,7 @@ impl eframe::App for RenderTestApp {
     }
 }
 
-fn rendertest(url: &str) -> ! {
+fn rendertest(url: &str, seek_to: Option<f64>) -> ! {
     let log_path = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("rendertest.log").to_string_lossy().to_string()))
@@ -3828,6 +3837,8 @@ fn rendertest(url: &str) -> ! {
                 shot_path,
                 shot_requested: false,
                 shot_saved: false,
+                seek_to,
+                seek_sent: false,
                 finished: false,
             }))
         }),
@@ -3845,7 +3856,15 @@ fn main() {
             .get(pos + 1)
             .cloned()
             .unwrap_or_else(|| "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8".to_string());
-        rendertest(&url);
+        let mut seek_to: Option<f64> = None;
+        if let Some(i) = args.iter().position(|a| a == "--seek") {
+            if let Some(s) = args.get(i + 1) {
+                if let Ok(v) = s.parse::<f64>() {
+                    seek_to = Some(v);
+                }
+            }
+        }
+        rendertest(&url, seek_to);
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 850.0]).with_min_inner_size([900.0, 600.0]).with_title("Nueva Web"),
