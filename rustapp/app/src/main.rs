@@ -999,13 +999,14 @@ impl App {
     /// linea de tiempo + transporte, en el flujo de la ficha.
     fn player_controls_ui(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         if self.player_child.is_some() || self.webview.is_some() {
-            ui.add_space(6.0);
+            egui::Frame::default().fill(egui::Color32::from_black_alpha(165)).corner_radius(egui::CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.style_mut().spacing.button_padding = egui::vec2(10.0, 4.0);
             ui.horizontal_wrapped(|ui| {
                 if self.webview.is_some() {
                     ui.label(egui::RichText::new(fmt_time(self.webview_drag_pos.unwrap_or(self.webview_time_pos))).color(MUTED2).size(12.5));
                     let mut tv = self.webview_drag_pos.unwrap_or(self.webview_time_pos);
                     let wdur = self.webview_duration;
-                    let sresp = ui.add_sized([420.0, 24.0], egui::Slider::new(&mut tv, 0.0..=wdur).show_value(false));
+                    let sresp = ui.add_sized([(ui.available_width() - 150.0).max(140.0), 20.0], egui::Slider::new(&mut tv, 0.0..=wdur).show_value(false));
                     if sresp.dragged() {
                         self.webview_drag_pos = Some(tv);
                     }
@@ -1027,7 +1028,7 @@ impl App {
                 if self.player_child.is_some() {
                     ui.label(egui::RichText::new(fmt_time(self.mpv_drag_pos.unwrap_or(self.mpv_time_pos))).color(MUTED2).size(12.5));
                     let mut tv = self.mpv_drag_pos.unwrap_or(self.mpv_time_pos);
-                    let sresp = ui.add_sized([420.0, 24.0], egui::Slider::new(&mut tv, 0.0..=self.mpv_duration.max(0.0)).show_value(false));
+                    let sresp = ui.add_sized([(ui.available_width() - 150.0).max(140.0), 20.0], egui::Slider::new(&mut tv, 0.0..=self.mpv_duration.max(0.0)).show_value(false));
                     if sresp.dragged() {
                         self.mpv_drag_pos = Some(tv);
                     }
@@ -1096,7 +1097,7 @@ impl App {
                     ui.label(egui::RichText::new("F11 = pantalla completa · Tras el captcha, el directo pasa a mpv con estos controles").color(MUTED).small());
                 }
             });
-            ui.add_space(6.0);
+            });
         }
     }
 
@@ -2899,7 +2900,7 @@ fn start_player_server() -> u16 {
                         .unwrap_or_default();
                     let esc = src.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
                     let page = format!(
-                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}#wrap{{position:relative;width:100%;height:100%}}iframe{{width:100%;height:calc(100% - 44px);border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}#bar{{position:absolute;left:0;right:0;bottom:44px;display:flex;gap:8px;align-items:center;padding:10px 14px;background:linear-gradient(transparent,rgba(0,0,0,.65));opacity:.25;transition:opacity .25s}}#bar:hover{{opacity:1}}#bar button{{background:rgba(20,20,20,.55);color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:20px;padding:6px 12px;cursor:pointer;font-size:14px}}#bar button:hover{{background:rgba(212,0,0,.75)}}</style></head><body><div id=\"wrap\"><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><div id=\"bar\"><button onclick=\"ipc('cmd:back')\">←</button><button onclick=\"ipc('cmd:seek:-10')\">-10 s</button><button onclick=\"ipc('cmd:pause')\">▶/⏸</button><button onclick=\"ipc('cmd:seek:+10')\">+10 s</button><button onclick=\"ipc('cmd:vol:-')\">Vol -</button><button onclick=\"ipc('cmd:vol:+')\">Vol +</button><button onclick=\"ipc('cmd:fullscreen')\">Pantalla completa</button></div></div><script>function ipc(m){{try{{window.ipc.postMessage(m);}}catch(e){{}}}}document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}#wrap{{position:relative;width:100%;height:100%}}iframe{{width:100%;height:calc(100% - 44px);border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}#bar{{position:absolute;left:0;right:0;bottom:44px;display:flex;gap:6px;align-items:center;padding:8px 10px;background:linear-gradient(transparent,rgba(0,0,0,.65));opacity:.25;transition:opacity .25s}}#bar:hover{{opacity:1}}#bar button{{background:rgba(20,20,20,.55);color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:20px;padding:4px 9px;cursor:pointer;font-size:12px}}#bar button:hover{{background:rgba(212,0,0,.75)}}</style></head><body><div id=\"wrap\"><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><div id=\"bar\"><button onclick=\"ipc('cmd:back')\">←</button><button onclick=\"ipc('cmd:seek:-10')\">-10 s</button><button onclick=\"ipc('cmd:pause')\">▶/⏸</button><button onclick=\"ipc('cmd:seek:+10')\">+10 s</button><button onclick=\"ipc('cmd:vol:-')\">Vol -</button><button onclick=\"ipc('cmd:vol:+')\">Vol +</button><button onclick=\"ipc('cmd:fullscreen')\">Pantalla completa</button></div></div><script>function ipc(m){{try{{window.ipc.postMessage(m);}}catch(e){{}}}}document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
                         esc
                     );
                     ("200 OK", page)
