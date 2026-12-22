@@ -1470,12 +1470,13 @@ impl App {
         let child = find_mpv_child(self.player_hwnd);
         #[cfg(not(windows))]
         let child = 0usize;
+        let has_ipc = self.player_cmd_tx.is_some();
         if child != 0 {
             if json.contains("\"pause\"") {
                 // Toggle inmediato por tecla + absoluto por IPC mas abajo
                 // (si el IPC llega, fija el estado deseado exacto).
                 send_key_to_player(child, 0x20);
-            } else if json.contains("absolute") {
+            } else if json.contains("absolute") && !has_ipc {
                 // Slider: delta por teclas desde la posicion conocida
                 // (observe_property); el seek absoluto por IPC de abajo
                 // corrige exacto si llega a mpv.
@@ -1487,24 +1488,24 @@ impl App {
                         send_key_to_player(child, vk);
                     }
                 }
-            } else if json.contains("\"seek\",-10") {
+            } else if json.contains("\"seek\",-10") && !has_ipc {
                 send_key_to_player(child, 0x25);
                 send_key_to_player(child, 0x25);
                 return;
-            } else if json.contains("\"seek\",10") {
+            } else if json.contains("\"seek\",10") && !has_ipc {
                 send_key_to_player(child, 0x27);
                 send_key_to_player(child, 0x27);
                 return;
-            } else if json.contains("\"volume\"") {
+            } else if json.contains("\"volume\"") && !has_ipc {
                 let v: f64 = json
                     .split("\"volume\",")
                     .nth(1)
                     .and_then(|r| r.trim_start_matches(|c: char| !(c.is_ascii_digit() || c == '-')).split(',').next())
-                    .and_then(|t| t.trim().trim_end_matches('}').parse().ok())
+                    .and_then(|t| t.trim().trim_end_matches(|c| c == '}' || c == ']').trim().parse().ok())
                     .unwrap_or(self.mpv_volume);
                 let diff = v - self.mpv_volume;
                 let vk = if diff >= 0.0 { 0x26 } else { 0x28 };
-                let presses = ((diff.abs() / 2.0).round() as i32).clamp(1, 10);
+                let presses = ((diff.abs() / 2.0).round() as i32).clamp(0, 10);
                 log_dbg(&format!("mpv_cmd teclas volumen -> {:.0} (teclas {})", v, presses));
                 for _ in 0..presses {
                     send_key_to_player(child, vk);
