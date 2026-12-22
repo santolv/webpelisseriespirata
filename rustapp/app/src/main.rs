@@ -709,6 +709,9 @@ struct App {
     webview_duration: f64,
     webview_drag_pos: Option<f64>,
     webview_tick: Option<std::time::Instant>,
+    autoplay_pending: bool,
+    scroll_to_links: bool,
+    links_rect: Option<egui::Rect>,
     player_scroll_pending: bool,
     player_cmd_tx: Option<mpsc::Sender<String>>,
     player_evt_rx: Option<mpsc::Receiver<(String, f64)>>,
@@ -833,6 +836,9 @@ impl App {
             webview_duration: 0.0,
             webview_drag_pos: None,
             webview_tick: None,
+            autoplay_pending: false,
+            scroll_to_links: false,
+            links_rect: None,
             player_scroll_pending: false,
             player_cmd_tx: None,
             player_evt_rx: None,
@@ -892,6 +898,23 @@ impl App {
         self.send(Req::SetCredentials(user, pass), "Iniciando sesión…");
     }
 
+    /// Mejor enlace directo para reproducir de un clic: sin captcha antes
+    /// que con captcha, luego por proveedorpreferido y calidad.
+    fn best_link_of(links: &[backend::Link]) -> Option<backend::Link> {
+        links.iter()
+            .filter(|l| l.typ == "s")
+            .min_by_key(|l| {
+                let prio = match l.provider_name.as_str() {
+                    "vidmoly.me" => 0, "streamtape.com" => 1, "mixdrop.bz" => 2, "vidoza.net" => 3,
+                    "upstream.to" => 4, "cloudvideo.tv" => 5, "gamovideo.com" => 6, "waaw.tv" => 7,
+                    "powvideo.org" => 8, "streamplay.to" => 9, _ => 5,
+                };
+                let qrank = match l.quality.as_str() { "hd1080" => 0, "hd720" => 1, "rhdtv" => 2, _ => 3 };
+                (l.requires_captcha, prio, qrank)
+            })
+            .cloned()
+    }
+
     fn open_detail(&mut self, path: &str) {
         self.stop_player();
         if self.view != View::Detail {
@@ -899,6 +922,9 @@ impl App {
         }
         self.view = View::Detail;
         self.detail = None;
+        self.autoplay_pending = false;
+        self.scroll_to_links = false;
+        self.links_rect = None;
         self.episodes.clear();
         self.episodes_season = None;
         self.report_for = None;
@@ -1195,6 +1221,8 @@ impl App {
                     let is_serie = d.kind == "serie";
                     let show_id = d.show_id.clone();
                     let latest_season = d.seasons.iter().filter(|s| s.season >= 1).map(|s| s.season).max();
+                    let autoplay_link = if self.autoplay_pending { Self::best_link_of(&d.links) } else { None };
+                    self.autoplay_pending = false;
                     self.detail = Some(d);
                     self.status_msg = String::new();
                     if is_serie {
@@ -1203,6 +1231,9 @@ impl App {
                             self.pending = true;
                             let _ = self.tx.send(Req::Episodes(show, season.to_string()));
                         }
+                    }
+                    if let Some(link) = autoplay_link {
+                        self.play_link(&link);
                     }
                 }
                 Resp::Detail(Err(e)) => {
@@ -1973,6 +2004,26 @@ impl eframe::App for App {
                         });
                     }
                     View::Home => {
+                        if let Some(first) = self.listing_items.first().cloned() {
+                            let hero_url = { let f = fanart_url(&first.poster); if f.is_empty() { first.poster.clone() } else { f } };
+                            let hw = ui.available_width();
+                            let hh = (hw * 9.0 / 16.0).clamp(200.0, 380.0);
+                            self.show_backdrop(ui, ctx, &hero_url, hw, hh, &first.title, None);
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&first.title).strong().size(28.0).color(WHITE));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add(egui::Button::new(egui::RichText::new("▶ Ver ahora").strong().size(16.0).color(WHITE)).fill(ACCENT).corner_radius(egui::CornerRadius::same(24)).min_size(egui::vec2(170.0, 48.0))).clicked() {
+                                        let p = first.path.clone();
+                                        self.open_detail(&p);
+                                        self.autoplay_pending = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(18.0);
+                            ui.label(egui::RichText::new("Seguir explorando").strong().size(20.0).color(WHITE));
+                            ui.add_space(8.0);
+                        }
                         ui.add_space(72.0);
                         ui.vertical_centered(|ui| {
                             ui.label(egui::RichText::new("¿Qué quieres ver?").strong().size(34.0));
@@ -2116,7 +2167,7 @@ impl App {
             let fanart = fanart_url(&poster);
             let hero_url = if fanart.is_empty() { poster.clone() } else { fanart };
             let width = ui.available_width();
-            let height = (width * 9.0 / 16.0).clamp(180.0, 340.0);
+            let height = (width * 9.0 / 16.0).clamp(200.0, 420.0);
             self.show_backdrop(ui, ctx, &hero_url, width, height, &title, subtitle.as_deref());
         }
         ui.add_space(16.0);
@@ -2148,42 +2199,50 @@ impl App {
         ui.add_space(14.0);
         ui.horizontal_wrapped(|ui| {
             if let Some(idx) = best_idx {
-                if ui.add(egui::Button::new(egui::RichText::new("▶ Reproducir").strong().size(16.0).color(WHITE)).fill(ACCENT).corner_radius(egui::CornerRadius::same(24)).min_size(egui::vec2(170.0, 48.0))).clicked() {
+                if ui.add(egui::Button::new(egui::RichText::new("▶ Reproducir").strong().size(17.0).color(WHITE)).fill(ACCENT).corner_radius(egui::CornerRadius::same(10)).min_size(egui::vec2(190.0, 52.0))).clicked() {
                     let link = self.detail.as_ref().unwrap().links[idx].clone();
                     self.play_link(&link);
                 }
             }
+            if has_streams && ui.add(pill_btn("Servidores ▾")).clicked() {
+                self.tab = DetailTab::Online;
+                self.fix_lang_for_tab();
+                self.scroll_to_links = true;
+            }
             if has_trailer && ui.add(pill_btn("Tráiler")).clicked() {
                 self.tab = DetailTab::Trailer;
-            }
-            if let Some(id) = &imdb_id {
-                let url = format!("https://imdb.com/title/{}", id);
-                if ui.add(ghost_link_btn("IMDb ↗")).clicked() {
-                    open_external(&url);
-                }
+                self.scroll_to_links = true;
             }
             if let Some(prev) = &prev_episode {
                 let p = prev.clone();
                 if ui.add(pill_btn("« Previo")).clicked() {
                     self.open_detail(&p);
+                    self.autoplay_pending = true;
                 }
             }
-            if kind == "episode" && ui.add(pill_btn("Lista de episodios")).clicked() {
+            if kind == "episode" && ui.add(pill_btn("Episodios")).clicked() {
                 self.open_detail(&format!("/serie/{}", perma));
             }
             if let Some(next) = &next_episode {
                 let n = next.clone();
                 if ui.add(pill_btn("Siguiente »")).clicked() {
                     self.open_detail(&n);
+                    self.autoplay_pending = true;
                 }
             }
-            if ui.add(ghost_link_btn("Ver en HDFull ↗")).clicked() {
-                open_external(&format!("https://hdfull.love{}", path));
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(ghost_link_btn("Ver en HDFull ↗")).clicked() {
+                    open_external(&format!("https://hdfull.love{}", path));
+                }
+                if let Some(id) = &imdb_id {
+                    let url = format!("https://imdb.com/title/{}", id);
+                    if ui.add(ghost_link_btn("IMDb ↗")).clicked() {
+                        open_external(&url);
+                    }
+                }
+            });
         });
-        ui.add_space(14.0);
-        ui.separator();
-        ui.add_space(14.0);
+        ui.add_space(10.0);
 
         // Área del reproductor incrustado (mpv con --wid / WebView2): ajuste
         // contain al ancho Y alto visibles de la ventana, sin desbordar ni
@@ -2274,6 +2333,7 @@ impl App {
                         let t = format!("{}x{} — {}", ep.season, ep.episode, if ep.title_es.is_empty() { &ep.title_en } else { &ep.title_es });
                         if ui.add(egui::Button::new(egui::RichText::new(t).strong()).frame(false)).clicked() {
                             self.open_detail(&ep_path);
+                            self.autoplay_pending = true;
                         }
                         let mut meta = ep.languages.join(", ");
                         if !ep.date_aired.is_empty() {
@@ -2293,7 +2353,7 @@ impl App {
             if has_trailer && tab_btn(ui, "Trailer", self.tab == DetailTab::Trailer).clicked() {
                 self.tab = DetailTab::Trailer;
             }
-            if has_streams && tab_btn(ui, "Online", self.tab == DetailTab::Online).clicked() {
+            if has_streams && tab_btn(ui, "Servidores", self.tab == DetailTab::Online).clicked() {
                 self.tab = DetailTab::Online;
                 self.fix_lang_for_tab();
             }
@@ -2383,6 +2443,13 @@ impl App {
         };
         let type_key = if self.tab == DetailTab::Downloads { "d" } else { "s" };
         let counts = self.tab_counts(d);
+        let head_resp = ui.label(egui::RichText::new(if type_key == "d" { "Descargas disponibles" } else { "Servidores disponibles" }).strong().size(17.0));
+        self.links_rect = Some(head_resp.rect);
+        if self.scroll_to_links {
+            self.scroll_to_links = false;
+            ui.scroll_to_rect(head_resp.rect, Some(egui::Align::Center));
+        }
+        ui.add_space(6.0);
 
         // Barra de idiomas (como la original)
         ui.horizontal_wrapped(|ui| {
