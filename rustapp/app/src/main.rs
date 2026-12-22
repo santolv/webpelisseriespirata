@@ -217,25 +217,49 @@ fn pwstr_string(p: windows::core::PWSTR) -> String {
 /// (tras resolver el captcha) pide el .m3u8/.mp4, lo guarda para que poll()
 /// cierre el WebView y reproduzca ese flujo en mpv con nuestros controles.
 #[cfg(windows)]
-fn register_powvideo_capture(wv: &wry::WebView, cap: &std::sync::Arc<std::sync::Mutex<Option<CapturedDirect>>>) {
+fn register_powvideo_capture(wv: &wry::WebView, cap: &std::sync::Arc<std::sync::Mutex<Option<CapturedDirect>>>, dur: &std::sync::Arc<std::sync::Mutex<f64>>) {
     use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
     use windows::core::{BOOL, HSTRING, PWSTR};
     use wry::WebViewExtWindows;
     let webview = wv.webview();
-    // Filtro amplio: el patron de PowVideo puede no acabar en .m3u8 en el
-    // path; se filtra dentro del handler y se diagnostican las demas.
-    for pat in ["https://*/*", "http://*/*"] {
-        if let Err(e) = unsafe { webview.AddWebResourceRequestedFilter(&HSTRING::from(pat), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL) } {
-            log_dbg(&format!("powvideo filtro {} fallo: {:?}", pat, e));
+    // Filtro amplio con _22 (incluye service workers, que el filtro clasico
+    // no ve y por donde puede pedir PowVideo el playlist); se filtra dentro.
+    use windows::core::Interface;
+    if let Ok(w22) = webview.cast::<ICoreWebView2_22>() {
+        for pat in ["https://*/*", "http://*/*"] {
+            if let Err(e) = unsafe { w22.AddWebResourceRequestedFilterWithRequestSourceKinds(&HSTRING::from(pat), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL) } {
+                log_dbg(&format!("powvideo filtro22 {} fallo: {:?}", pat, e));
+            }
         }
+        log_dbg("powvideo: filtro _22 (todas las fuentes) registrado");
+    } else {
+        for pat in ["https://*/*", "http://*/*"] {
+            if let Err(e) = unsafe { webview.AddWebResourceRequestedFilter(&HSTRING::from(pat), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL) } {
+                log_dbg(&format!("powvideo filtro {} fallo: {:?}", pat, e));
+            }
+        }
+        log_dbg("powvideo: filtro clasico registrado (_22 no disponible)");
     }
     let cap2 = cap.clone();
+    let dur2 = dur.clone();
     let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| unsafe {
         let Some(args) = args else { return Ok(()); };
         let request = args.Request()?;
         let mut uri_pw = PWSTR::null();
         request.Uri(&mut uri_pw)?;
         let uri = pwstr_string(uri_pw);
+        // Duracion real desde los pings de JW (parametro vd=, en segundos).
+        if uri.contains("vd=") {
+            for part in uri.split('&') {
+                if let Some(v) = part.strip_prefix("vd=") {
+                    if let Ok(d) = v.parse::<f64>() {
+                        if d > 0.0 {
+                            if let Ok(mut g) = dur2.lock() { *g = d; }
+                        }
+                    }
+                }
+            }
+        }
         let path = uri.split('?').next().unwrap_or("").split('#').next().unwrap_or("");
         let lp = path.to_lowercase();
         if !(lp.ends_with(".m3u8") || lp.ends_with(".mp4")) {
@@ -476,11 +500,17 @@ fn foreground_is_ours(_top_hwnd: usize) -> bool { false }
 fn find_webview_widget(top_hwnd: usize) -> usize {
     static FOUND1: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static FOUND0: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     unsafe extern "system" fn cb(hwnd: w32::HWND, _lparam: isize) -> i32 {
         let mut buf = [0u16; 64];
         let n = w32::GetClassNameW(hwnd, buf.as_mut_ptr(), 64);
         if n > 0 {
             let cls = String::from_utf16_lossy(&buf[..n as usize]);
+            if let Ok(mut g) = NAMES.lock() {
+                if g.len() < 24 {
+                    g.push(cls.clone());
+                }
+            }
             if cls == "Chrome_WidgetWin_1" && FOUND1.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 FOUND1.store(hwnd as usize, std::sync::atomic::Ordering::SeqCst);
             } else if cls == "Chrome_WidgetWin_0" && FOUND0.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -491,11 +521,20 @@ fn find_webview_widget(top_hwnd: usize) -> usize {
     }
     FOUND1.store(0, std::sync::atomic::Ordering::SeqCst);
     FOUND0.store(0, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut g) = NAMES.lock() {
+        g.clear();
+    }
     unsafe {
         w32::EnumChildWindows(top_hwnd as *mut std::ffi::c_void, cb, 0);
     }
     let w1 = FOUND1.load(std::sync::atomic::Ordering::SeqCst);
-    if w1 != 0 { w1 } else { FOUND0.load(std::sync::atomic::Ordering::SeqCst) }
+    let found = if w1 != 0 { w1 } else { FOUND0.load(std::sync::atomic::Ordering::SeqCst) };
+    if found == 0 {
+        if let Ok(g) = NAMES.lock() {
+            log_dbg(&format!("webview widgets hijos (sin Chrome_WidgetWin): {}", g.join(",")));
+        }
+    }
+    found
 }
 #[cfg(not(windows))]
 fn find_webview_widget(_top_hwnd: usize) -> usize { 0 }
@@ -652,6 +691,7 @@ struct App {
     pending_embed: Option<String>,
     pending_webview: Option<(String, String)>, // (embed_url, referer)
     webview_capture: Option<std::sync::Arc<std::sync::Mutex<Option<CapturedDirect>>>>,
+    webview_duration_shared: Option<std::sync::Arc<std::sync::Mutex<f64>>>,
     pending_direct_headers: Option<(String, String, String)>, // (referer, user-agent, cookie) del directo capturado
     webview_fullscreen: bool,
     egui_ctx: egui::Context,
@@ -775,6 +815,7 @@ impl App {
             pending_embed: None,
             pending_webview: None,
             webview_capture: None,
+            webview_duration_shared: None,
             pending_direct_headers: None,
             webview_fullscreen: false,
             egui_ctx: ctx.clone(),
@@ -867,6 +908,14 @@ impl App {
             log_dbg("mpv salio (try_wait Some)");
             self.stop_player();
             self.status_msg = "El reproductor (mpv) se cerró".to_string();
+        }
+        if let Some(arc) = &self.webview_duration_shared {
+            if let Ok(v) = arc.lock() {
+                if *v > 0.0 && *v != self.webview_duration {
+                    self.webview_duration = *v;
+                    log_dbg(&format!("webview duracion por ping vd = {:.0}s", v));
+                }
+            }
         }
         // Cronometro propio para la linea de tiempo en fase WebView
         // (estimacion: suma mientras no este pausado por nuestros botones).
@@ -1312,6 +1361,7 @@ impl App {
         self.mpv_volume = 100.0;
         self.mpv_drag_pos = None;
         self.webview_capture = None;
+        self.webview_duration_shared = None;
         self.pending_direct_headers = None;
         self.webview_paused = false;
         self.webview_time_pos = 0.0;
@@ -1519,6 +1569,8 @@ impl App {
             };
             let capture_arc = std::sync::Arc::new(std::sync::Mutex::new(None::<CapturedDirect>));
             self.webview_capture = Some(capture_arc.clone());
+            let dur_arc = std::sync::Arc::new(std::sync::Mutex::new(0.0f64));
+            self.webview_duration_shared = Some(dur_arc.clone());
             match wry::WebViewBuilder::new()
                 .with_url(page_url.clone())
                 .with_autoplay(true)
@@ -1533,7 +1585,7 @@ impl App {
                 .build_as_child(frame)
             {
                 Ok(wv) => {
-                    register_powvideo_capture(&wv, &capture_arc);
+                    register_powvideo_capture(&wv, &capture_arc, &dur_arc);
                     log_dbg(&format!("webview creado OK bounds={:?}", r));
                     self.webview = Some(wv);
                     self.webview_rect = Some(r);
