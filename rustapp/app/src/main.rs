@@ -1325,7 +1325,11 @@ impl App {
         }
         if let Some(t) = dragged_to {
             if bar_resp.drag_stopped() || bar_resp.clicked() {
-                self.mpv_cmd(format!("{{\"command\":[\"seek\",{:.3},\"absolute\"]}}", t));
+                let cur = self.mpv_drag_pos.unwrap_or(self.mpv_time_pos).max(0.0);
+                let delta = t - cur;
+                if delta.abs() > 1e-6 {
+                    self.mpv_cmd(format!("{{\"command\":[\"seek\",{:.3},\"relative\"]}}", delta));
+                }
                 self.mpv_time_pos = t;
                 self.mpv_drag_pos = None;
                 log_dbg(&format!("seek bar -> {:.1}s", t));
@@ -3115,6 +3119,12 @@ impl App {
             self.player_rect = None;
         }
 
+        // Si hay un reproductor activo, no mostrar más información:
+        // solo el vídeo y sus controles sobre él.
+        if self.player_active() || self.webview.is_some() || self.pending_embed.is_some() || self.pending_webview.is_some() {
+            return;
+        }
+
         // Series: indice estilo Netflix (temporadas a la izquierda,
         // episodios a la derecha). Solo en fichas de serie.
         if kind == "serie" && !seasons.is_empty() && show_id.is_some() {
@@ -3645,7 +3655,7 @@ fn selftest() -> i32 {
     }
     if code == 0 {
         match st.direct_media("https://vidmoly.biz/embed-gmklghlqc4rd-920x560.html") {
-            Ok(Some(src)) => log.push_str(&format!("direct: {}\n", &src[..src.len().min(90)])),
+            Ok(Some(src)) => log.push_str(&format!("direct: {}\n", src)),
             Ok(None) => log.push_str("direct: sin medio (captcha o sin fuente)\n"),
             Err(e) => log.push_str(&format!("direct error: {}\n", e)),
         }
