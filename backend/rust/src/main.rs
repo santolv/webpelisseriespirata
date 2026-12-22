@@ -115,21 +115,60 @@ impl State {
         let jar = self.jar.to_string_lossy().into_owned();
         let mut full: Vec<&str> = vec!["-sS", "-L", "--compressed", ver, "--max-time", "40", "-A", UA, "-c", &jar, "-b", &jar];
         full.extend_from_slice(args);
-        let out = Command::new(bin).args(&full).output().map_err(|e| format!("curl falló: {e}"))?;
+        let mut cmd = Command::new(bin);
+        cmd.args(&full);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: sin consola visible
+        }
+        let out = cmd.output().map_err(|e| format!("curl falló: {e}"))?;
         if !out.status.success() {
             return Err(format!("curl falló: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(Self::decode_html_bytes(&out.stdout))
     }
     fn curl_plain(args: &[&str]) -> Result<String, String> {
         let (bin, ver) = curl_bin_and_ver();
         let mut full: Vec<&str> = vec!["-sS", "-L", "--compressed", ver, "--max-time", "40", "-A", UA];
         full.extend_from_slice(args);
-        let out = Command::new(bin).args(&full).output().map_err(|e| format!("curl falló: {e}"))?;
+        let mut cmd = Command::new(bin);
+        cmd.args(&full);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: sin consola visible
+        }
+        let out = cmd.output().map_err(|e| format!("curl falló: {e}"))?;
         if !out.status.success() {
             return Err(format!("curl falló: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(Self::decode_html_bytes(&out.stdout))
+    }
+    fn decode_html_bytes(bytes: &[u8]) -> String {
+        // HDFull puede servir páginas en ISO-8859-1: si no es UTF-8 válido,
+        // decodificar como latin1 en vez de perder caracteres (□).
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => bytes.iter().map(|&b| b as char).collect(),
+        }
+    }
+    fn curl_bytes_plain(args: &[&str]) -> Result<Vec<u8>, String> {
+        let (bin, ver) = curl_bin_and_ver();
+        let mut full: Vec<&str> = vec!["-sS", "-L", "--compressed", ver, "--max-time", "40", "-A", UA];
+        full.extend_from_slice(args);
+        let mut cmd = Command::new(bin);
+        cmd.args(&full);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.output().map_err(|e| format!("curl falló: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("curl falló: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(out.stdout)
     }
     fn ensure_login(&self, force: bool) -> Result<(), String> {
         if !force && self.is_logged_in() {
@@ -1469,6 +1508,32 @@ fn frontend_path() -> PathBuf {
     }
     cands.into_iter().next().unwrap_or_else(|| PathBuf::from("frontend/index.html"))
 }
+fn poster_response(target: &str) -> Result<(String, Vec<u8>), (u16, String)> {
+    // Proxy de miniaturas del CDN a través del propio servidor: el navegador
+    // las carga desde el mismo origen (sin hotlink ni bloqueos de terceros).
+    let query = target.split_once('?').map(|x| x.1).unwrap_or("");
+    let params = parse_params(query);
+    let url = params.get("url").cloned().unwrap_or_default();
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .map(|r| r.split('/').next().unwrap_or(""))
+        .unwrap_or("");
+    if host != "hdfullcdn.cc" {
+        return Err((400, "Proveedor de imagen no permitido".to_string()));
+    }
+    let bytes = State::curl_bytes_plain(&["-H", "Referer: https://hdfull.love/", &url]).map_err(|e| (502, e))?;
+    let ctype = if url.contains(".png") {
+        "image/png"
+    } else if url.contains(".webp") {
+        "image/webp"
+    } else if url.contains(".gif") {
+        "image/gif"
+    } else {
+        "image/jpeg"
+    };
+    Ok((ctype.to_string(), bytes))
+}
 fn handle(st: &State, method: &str, target: &str, body: &str) -> Result<(u16, String, String), String> {
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
@@ -1702,6 +1767,22 @@ fn main() {
         std::thread::spawn(move || {
             let mut stream = stream;
             let Some((method, target, body)) = read_request(&mut stream) else { return };
+            if target.split('?').next() == Some("/api/poster") {
+                match poster_response(&target) {
+                    Ok((ctype, bytes)) => {
+                        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n", ctype, bytes.len());
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&bytes);
+                    }
+                    Err((code, e)) => {
+                        let payload = err_json(&e);
+                        let resp = format!("HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}", code, reason(code), payload.len(), payload);
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                let _ = stream.flush();
+                return;
+            }
             let (status, ctype, payload) = match handle(&st, &method, &target, &body) {
                 Ok(r) => r,
                 Err(e) => (502, "application/json; charset=utf-8".to_string(), err_json(&e)),

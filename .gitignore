@@ -1,2 +1,6 @@
 .env
 backend/tools/
+target/
+*.log
+rustapp/tools/
+rustapp/nueva-web-app.exe

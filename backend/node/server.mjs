@@ -78,9 +78,20 @@ let loginPromise = null;
 // ---------------------------------------------------------------------------
 // curl con jar de cookies compartido (una sola sesión para el proxy)
 // ---------------------------------------------------------------------------
+function decodeHtmlBytes(buf) {
+  // HDFull puede servir ISO-8859-1: si no es UTF-8 válido, windows-1252
+  // en vez de perder caracteres (□).
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+  catch { return new TextDecoder('windows-1252').decode(buf); }
+}
 function curl(args) {
-  const res = spawnSync(CURL_BIN, ['-sS', '-L', '--compressed', ...CURL_HTTP_ARGS, '--max-time', '40', '-A', UA, '-c', JAR, '-b', JAR, ...args], { encoding: 'utf8', maxBuffer: 12 * 1024 * 1024 });
-  if (res.status !== 0) throw new Error('curl falló: ' + (res.stderr || res.status));
+  const res = spawnSync(CURL_BIN, ['-sS', '-L', '--compressed', ...CURL_HTTP_ARGS, '--max-time', '40', '-A', UA, '-c', JAR, '-b', JAR, ...args], { maxBuffer: 12 * 1024 * 1024, windowsHide: true });
+  if (res.status !== 0) throw new Error('curl falló: ' + (res.stderr?.toString('utf8') || res.status));
+  return decodeHtmlBytes(res.stdout);
+}
+function curlBuffer(args) {
+  const res = spawnSync(CURL_BIN, ['-sS', '-L', '--compressed', ...CURL_HTTP_ARGS, '--max-time', '40', '-A', UA, ...args], { maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+  if (res.status !== 0) throw new Error('curl falló: ' + (res.stderr?.toString('utf8') || res.status));
   return res.stdout;
 }
 
@@ -662,6 +673,24 @@ const server = http.createServer(async (req, res) => {
       let episodes = [];
       try { episodes = JSON.parse(out); } catch { episodes = []; }
       sendJson(res, { episodes });
+      return;
+    }
+
+    if (pathname === '/api/poster') {
+      // Proxy de miniaturas del CDN a través del propio servidor: el navegador
+      // las carga desde el mismo origen (sin hotlink ni bloqueos de terceros).
+      const posterUrl = url.searchParams.get('url') || '';
+      let parsedPoster;
+      try { parsedPoster = new URL(posterUrl); } catch { sendJson(res, { error: 'URL no válida' }, 400); return; }
+      if (parsedPoster.hostname !== 'hdfullcdn.cc') { sendJson(res, { error: 'Proveedor de imagen no permitido' }, 400); return; }
+      try {
+        const buf = curlBuffer(['-H', 'Referer: https://hdfull.love/', posterUrl]);
+        const ctype = posterUrl.includes('.png') ? 'image/png' : posterUrl.includes('.webp') ? 'image/webp' : posterUrl.includes('.gif') ? 'image/gif' : 'image/jpeg';
+        res.writeHead(200, { 'Content-Type': ctype, 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=86400' });
+        res.end(buf);
+      } catch (e) {
+        sendJson(res, { error: String(e.message || e) }, 502);
+      }
       return;
     }
 

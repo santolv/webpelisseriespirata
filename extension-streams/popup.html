@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Stream Sniffer</title>
+<style>
+  body { width: 360px; margin: 0; font-family: system-ui, Segoe UI, sans-serif; background: #101012; color: #f2f2f5; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px 4px; }
+  h1 { font-size: 14px; margin: 0; font-weight: 600; }
+  button { background: #26262b; color: #f2f2f5; border: 1px solid #3a3a3f; border-radius: 8px; padding: 5px 10px; cursor: pointer; font-size: 12px; }
+  button:hover { background: #33333a; }
+  button.export { background: #d40000; border-color: #d40000; font-weight: 600; }
+  button.export:hover { background: #b00000; }
+  .exportrow { display: flex; gap: 6px; padding: 8px 12px 2px; }
+  .exportrow button { flex: 1; }
+  .row { display: flex; gap: 6px; align-items: center; padding: 6px 12px; font-size: 12px; color: #c9c9cf; }
+  #q { margin: 4px 12px 0; width: calc(100% - 24px); box-sizing: border-box; background: #17171b; color: #f2f2f5; border: 1px solid #3a3a3f; border-radius: 8px; padding: 6px 8px; font-size: 12px; }
+  #list { max-height: 380px; overflow-y: auto; padding: 0 12px 8px; margin-top: 6px; }
+  .muted { color: #9a9aa2; font-size: 12px; }
+  .item { border: 1px solid #2b2b31; border-radius: 10px; padding: 8px; margin: 8px 0; background: #17171b; }
+  .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
+  .badge { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 20px; background: #444; }
+  .k-m3u8 { background: #d40000; } .k-mp4 { background: #14532d; } .k-mpd { background: #5b21b6; } .k-segment { background: #6b6b72; }
+  .t { font-size: 11px; color: #9a9aa2; }
+  .url { font-size: 11px; word-break: break-all; color: #e8e8ec; }
+  details { margin-top: 5px; font-size: 11px; color: #c9c9cf; }
+  details pre { white-space: pre-wrap; word-break: break-all; background: #0d0d0f; border: 1px solid #2b2b31; border-radius: 8px; padding: 6px; font-size: 10px; }
+  .actions { display: flex; gap: 6px; margin-top: 7px; }
+  footer { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px 12px; }
+  #count { font-size: 11px; color: #9a9aa2; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Todo el tráfico</h1>
+  <button id="refresh" title="Volver a cargar la lista">↻ Actualizar</button>
+</header>
+<div class="exportrow">
+  <button id="exportAll" class="export">⬇ Exportar TODO a JSON</button>
+  <button id="exportPlayable" class="export">⬇ Solo jugables</button>
+</div>
+<input id="q" type="search" placeholder="Filtrar: texto de la URL, GET, m3u8, 200…">
+<label class="row"><input type="checkbox" id="onlyPlayable"> Solo jugables m3u8/mp4/mpd</label>
+<div id="list"><p class="muted">Cargando…</p></div>
+<footer>
+  <button id="clear">Limpiar esta pestaña</button>
+  <span id="count"></span>
+</footer>
+<script src="popup.js"></script>
+</body>
+</html>

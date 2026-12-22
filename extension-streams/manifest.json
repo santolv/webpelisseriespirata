@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Stream Sniffer — cazar m3u8/mp4",
+  "version": "2.0.0",
+  "description": "Captura las peticiones web de streaming (m3u8, mp4, mpd y segmentos) que hace cualquier página y te deja copiar el enlace directo.",
+  "permissions": ["webRequest", "storage", "tabs", "downloads"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Stream Sniffer — ver enlaces capturados"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["page-hook.js"],
+      "matches": ["<all_urls>"]
+    }
+  ]
+}

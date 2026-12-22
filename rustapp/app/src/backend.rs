@@ -70,17 +70,28 @@ fn load_dotenv() {
         }
     }
 }
-fn bundled_curl() -> Option<PathBuf> {
+pub(crate) fn decode_html_bytes(bytes: &[u8]) -> String {
+    // HDFull puede servir ISO-8859-1: si no es UTF-8 válido, latin1 en vez de □.
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+    }
+}
+pub(crate) fn bundled_curl() -> Option<PathBuf> {
     // curl bundled (backend/tools, con HTTP/3): la ruta TCP/TLS a HDFull puede
     // ser reseteada (curl 35); QUIC/UDP (HTTP/3) la salta.
     let mut cands = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/curl.exe")];
+    cands.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../backend/tools/curl.exe"));
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
             cands.push(d.join("../../../tools/curl.exe"));
+            cands.push(d.join("../backend/tools/curl.exe"));
+            cands.push(d.join("../../../../backend/tools/curl.exe"));
         }
     }
     cands.push(PathBuf::from("../../tools/curl.exe"));
     cands.push(PathBuf::from("backend/tools/curl.exe"));
+    cands.push(PathBuf::from("tools/curl.exe"));
     cands.into_iter().find(|p| p.exists())
 }
 fn curl_bin_and_ver() -> (String, &'static str) {
@@ -127,10 +138,10 @@ impl State {
     // memoria. Verificado contra HDFull (login/buscar/episodios OK con
     // native-tls/Schannel; a diferencia de fetch de Node, la huella pasa).
     fn http_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-        http_bytes_with(&self.http, args)
+        http_bytes_with(&self.http, args, Some(&self.jar))
     }
     fn curl(&self, args: &[&str]) -> Result<String, String> {
-        Ok(String::from_utf8_lossy(&self.http_bytes(args)?).into_owned())
+        Ok(decode_html_bytes(&self.http_bytes(args)?))
     }
     fn ensure_login(&self, force: bool) -> Result<(), String> {
         if !force && self.is_logged_in() {
@@ -1788,7 +1799,56 @@ pub(crate) fn parse_episodes(raw: &str) -> Vec<Episode> {
     out
 }
 
-fn http_bytes_with(client: &reqwest::blocking::Client, args: &[&str]) -> Result<Vec<u8>, String> {
+fn run_bundled_curl(
+    bin: &std::path::Path,
+    method: reqwest::Method,
+    headers: &[(String, String)],
+    fields: &[(String, String)],
+    url: &str,
+    jar: Option<&std::path::Path>,
+) -> Result<Vec<u8>, String> {
+    let mut a: Vec<String> = vec![
+        "-sS".into(), "-L".into(), "--compressed".into(), "--http3".into(),
+        "--max-time".into(), "40".into(), "-A".into(), UA.into(),
+    ];
+    if let Some(jar) = jar {
+        a.push("-c".into());
+        a.push(jar.to_string_lossy().into_owned());
+        a.push("-b".into());
+        a.push(jar.to_string_lossy().into_owned());
+    }
+    if method != reqwest::Method::GET {
+        a.push("-X".into());
+        a.push(method.as_str().to_string());
+    }
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-type") && !fields.is_empty() {
+            continue;
+        }
+        a.push("-H".into());
+        a.push(format!("{k}: {v}"));
+    }
+    for (k, v) in fields {
+        a.push("--data-urlencode".into());
+        a.push(format!("{k}={v}"));
+    }
+    a.push(url.to_string());
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(&a);
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW: curl es de consola; sin esto, Windows abre una
+        // ventana de consola visible en cada petición del proceso GUI.
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| format!("curl falló: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("curl falló: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(out.stdout)
+}
+fn http_bytes_with(client: &reqwest::blocking::Client, args: &[&str], jar: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
     let mut method = reqwest::Method::GET;
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut fields: Vec<(String, String)> = Vec::new();
@@ -1835,6 +1895,9 @@ fn http_bytes_with(client: &reqwest::blocking::Client, args: &[&str]) -> Result<
         }
     }
     let url = url.ok_or_else(|| "sin URL".to_string())?;
+    if let Some(bin) = bundled_curl() {
+        return run_bundled_curl(&bin, method, &headers, &fields, &url, jar);
+    }
     let mut req = client.request(method, &url);
     for (k, v) in &headers {
         if k.eq_ignore_ascii_case("content-type") && !fields.is_empty() {
@@ -1858,7 +1921,7 @@ fn curl_plain_bytes(args: &[&str]) -> Option<Vec<u8>> {
             .build()
             .expect("reqwest client")
     });
-    http_bytes_with(client, args).ok()
+    http_bytes_with(client, args, None).ok()
 }
 
 impl State {

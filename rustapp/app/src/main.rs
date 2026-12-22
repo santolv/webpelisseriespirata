@@ -90,6 +90,52 @@ const CARD: egui::Color32 = egui::Color32::from_rgb(17, 17, 19);
 const GHOST_BORDER: egui::Color32 = egui::Color32::from_rgb(58, 58, 60);
 const DESC_TEXT: egui::Color32 = egui::Color32::from_rgb(209, 209, 214);
 const WHITE: egui::Color32 = egui::Color32::WHITE;
+
+// Botones idénticos al frontend (index.html): .btn píldora panel2, .btn.primary
+// accent, .btn.small.primary, .navbtn transparente y .tab píldora con activa accent.
+fn primary_btn(text: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(text).strong().size(14.0).color(WHITE))
+        .fill(ACCENT)
+        .corner_radius(egui::CornerRadius::same(18))
+}
+fn pill_btn(text: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(text).strong().size(14.0).color(TEXT))
+        .corner_radius(egui::CornerRadius::same(18))
+}
+fn small_primary_btn(text: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(text).strong().size(12.5).color(WHITE))
+        .fill(ACCENT)
+        .corner_radius(egui::CornerRadius::same(16))
+}
+fn nav_btn(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
+    // .navbtn: transparente, muted2; activa en blanco y negrita.
+    let txt = if selected {
+        egui::RichText::new(text).strong().size(14.0).color(WHITE)
+    } else {
+        egui::RichText::new(text).size(14.0).color(MUTED2)
+    };
+    ui.add(egui::Button::new(txt).frame(false).corner_radius(egui::CornerRadius::same(8)))
+}
+fn tab_btn(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
+    // .tab dentro de .tabs (panel): activa accent/blanco, resto transparente muted2.
+    let txt = if selected {
+        egui::RichText::new(text).strong().size(14.0).color(WHITE)
+    } else {
+        egui::RichText::new(text).size(14.0).color(MUTED2)
+    };
+    let mut btn = egui::Button::new(txt).frame(false).corner_radius(egui::CornerRadius::same(18));
+    if selected {
+        btn = btn.fill(ACCENT);
+    }
+    ui.add(btn)
+}
+fn ghost_link_btn(text: &str) -> egui::Button<'_> {
+    // .btn-hero.ghost del frontend: transparente, borde fino, texto subrayado.
+    egui::Button::new(egui::RichText::new(text).size(15.0).color(TEXT).underline())
+        .fill(egui::Color32::TRANSPARENT)
+        .stroke(egui::Stroke::new(1.0, GHOST_BORDER))
+        .corner_radius(egui::CornerRadius::same(24))
+}
 fn poster_bg(path: &str) -> egui::Color32 {
     let mut h: u64 = 0;
     for b in path.bytes() {
@@ -113,6 +159,9 @@ mod w32 {
         pub fn CreateWindowExW(ex_style: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: *mut c_void, inst: *mut c_void, param: *mut c_void) -> HWND;
         pub fn DestroyWindow(hwnd: HWND) -> i32;
         pub fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        pub fn PostMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> i32;
+        pub fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
+        pub fn EnumChildWindows(parent: HWND, lpfn: unsafe extern "system" fn(HWND, isize) -> i32, lparam: isize) -> i32;
     }
     pub const WS_CHILD: u32 = 0x4000_0000;
     pub const WS_VISIBLE: u32 = 0x1000_0000;
@@ -122,6 +171,138 @@ mod w32 {
 }
 
 /// Comando sin ventana de consola en Windows (CREATE_NO_WINDOW).
+fn log_dbg(msg: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let path = dir.join("nueva-web-app.log");
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                use std::io::Write;
+                let _ = writeln!(f, "{} {}", secs, msg);
+            }
+        }
+    }
+}
+fn spawn_mpv_ipc(pipe_path: String, cmd_rx: mpsc::Receiver<String>, evt_tx: mpsc::Sender<(String, f64)>) {
+    std::thread::spawn(move || {
+        let mut file = None;
+        for _ in 0..600 {
+            if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&pipe_path) {
+                file = Some(f);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let Some(mut file) = file else {
+            log_dbg("ipc connect fallo tras reintentos");
+            return;
+        };
+        log_dbg("ipc conectado");
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        match file.try_clone() {
+            Err(e) => log_dbg(&format!("ipc try_clone fallo: {}", e)),
+            Ok(read_file) => {
+            let etx = evt_tx.clone();
+            let ready_r = ready.clone();
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let reader = BufReader::new(read_file);
+                for line in reader.lines() {
+                    let Ok(line) = line else { log_dbg("ipc reader EOF"); break };
+                    let Some(pos) = line.find("\"data\":") else { continue };
+                    let rest = line[pos + 7..].trim_start();
+                    let kv: Option<(&str, f64)> = if line.contains("\"property-change\"") {
+                        // Evento push de observe_property:
+                        // {"event":"property-change","name":"time-pos","data":123.4}
+                        let name = line.find("\"name\":\"").map(|p| { let s = &line[p + 8..]; &s[..s.find('"').unwrap_or(s.len())] }).unwrap_or("");
+                        match name {
+                            "time-pos" => rest.split(|c: char| c == ',' || c == '}').next().and_then(|t| t.trim().parse::<f64>().ok()).map(|v| ("time", v)),
+                            "duration" => rest.split(|c: char| c == ',' || c == '}').next().and_then(|t| t.trim().parse::<f64>().ok()).map(|v| ("duration", v)),
+                            "pause" => if rest.starts_with("true") { Some(("pause", 1.0)) } else if rest.starts_with("false") { Some(("pause", 0.0)) } else { None },
+                            "volume" => rest.split(|c: char| c == ',' || c == '}').next().and_then(|t| t.trim().parse::<f64>().ok()).map(|v| ("volume", v)),
+                            _ => None,
+                        }
+                    } else if line.contains("\"request_id\":1") {
+                        rest.split(|c: char| c == ',' || c == '}').next().and_then(|t| t.trim().parse::<f64>().ok()).map(|v| ("time", v))
+                    } else if line.contains("\"request_id\":2") {
+                        rest.split(|c: char| c == ',' || c == '}').next().and_then(|t| t.trim().parse::<f64>().ok()).map(|v| ("duration", v))
+                    } else if line.contains("\"request_id\":3") {
+                        if rest.starts_with("true") { Some(("pause", 1.0)) } else if rest.starts_with("false") { Some(("pause", 0.0)) } else { None }
+                    } else if line.contains("\"request_id\":4") {
+                        rest.split(|c: char| c == ',' || c == '}').next().and_then(|t| t.trim().parse::<f64>().ok()).map(|v| ("volume", v))
+                    } else { None };
+                    if let Some((k, v)) = kv {
+                        if k == "time" && !ready_r.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            log_dbg("ipc listo (primer time-pos)");
+                        }
+                        let _ = etx.send((k.to_string(), v));
+                    }
+                }
+            });
+            }
+        }
+        use std::io::Write;
+        // Estado por eventos push (observe_property): mpv empuja
+        // time-pos/duration/pause/volume. Sin polls cada 500ms: esas
+        // escrituras periodicas acaban bloqueando este hilo y los
+        // comandos de la barra nunca llegan a mpv.
+        for (id, prop) in [(1, "time-pos"), (2, "duration"), (3, "pause"), (4, "volume")] {
+            let mut line = format!("{{\"command\":[\"observe_property\",{},\"{}\"]}}", id, prop);
+            line.push('\n');
+            let _ = file.write_all(line.as_bytes());
+        }
+        log_dbg("ipc observe registrados");
+        let mut pending_cmds: Vec<String> = Vec::new();
+        let mut was_ready = false;
+        let mut pending_since: Option<std::time::Instant> = None;
+        loop {
+            match cmd_rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(cmd) => { if pending_cmds.is_empty() { pending_since = Some(std::time::Instant::now()); } pending_cmds.push(cmd) },
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            // No enviar comandos de usuario hasta que mpv tenga el medio
+            // cargado (time-pos disponible): antes responde "error running
+            // command" y se pierden (pausa/seek en los primeros segundos).
+            let is_ready = ready.load(std::sync::atomic::Ordering::SeqCst);
+            let flush_due = is_ready || pending_since.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(false);
+            if flush_due && !was_ready && !pending_cmds.is_empty() {
+                log_dbg(&format!("ipc listo: liberando {} comandos en espera (ready={})", pending_cmds.len(), is_ready));
+            }
+            was_ready = is_ready;
+            if flush_due {
+                pending_since = None;
+                let mut failed = false;
+                for cmd in pending_cmds.drain(..) {
+                    // Una sola escritura por linea (JSON+LF): en modo mensaje
+                    // trocear en dos WriteFile, mas flush(), puede bloquear el hilo.
+                    let mut line = cmd;
+                    line.push('\n');
+                    if file.write_all(line.as_bytes()).is_err() {
+                        log_dbg("ipc write fallo");
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed {
+                    break;
+                }
+            }
+            // Sin polls: el estado llega por observe_property (arriba).
+        }
+    });
+}
+fn fmt_time(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "0:00".to_string();
+    }
+    let s = secs.round() as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
 fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
     let mut c = Command::new(program);
     #[cfg(windows)]
@@ -131,6 +312,37 @@ fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
     }
     c
 }
+
+/// Envía una tecla (WM_KEYDOWN/WM_KEYUP) a la ventana de mpv incrustado:
+/// espacio = pausa, flechas = seek/volumen (bindings por defecto de mpv).
+#[cfg(windows)]
+fn find_mpv_child(container: usize) -> usize {
+    static FOUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    unsafe extern "system" fn cb(hwnd: w32::HWND, _lparam: isize) -> i32 {
+        FOUND.store(hwnd as usize, std::sync::atomic::Ordering::SeqCst);
+        0
+    }
+    FOUND.store(0, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        w32::EnumChildWindows(container as *mut std::ffi::c_void, cb, 0);
+    }
+    FOUND.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(not(windows))]
+fn find_mpv_child(_container: usize) -> usize { 0 }
+
+#[cfg(windows)]
+fn send_key_to_player(hwnd: usize, vk: u16) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        w32::PostMessageW(hwnd as *mut std::ffi::c_void, 0x0100, vk as usize, 0);
+        w32::PostMessageW(hwnd as *mut std::ffi::c_void, 0x0101, vk as usize, 0);
+    }
+}
+#[cfg(not(windows))]
+fn send_key_to_player(_hwnd: usize, _vk: u16) {}
 
 fn fanart_url(poster: &str) -> String {
     if let Some(pos) = poster.find("/tthumb/") {
@@ -155,7 +367,8 @@ fn get_top_hwnd(frame: &eframe::Frame) -> usize {
     0
 }
 
-fn fetch_poster_image(url: &str) -> Option<Arc<egui::ColorImage>> {
+fn poster_bytes(url: &str) -> Option<Vec<u8>> {
+    // 1) reqwest directo (sin subprocesos), como hasta ahora.
     static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     let client = CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
@@ -164,10 +377,29 @@ fn fetch_poster_image(url: &str) -> Option<Arc<egui::ColorImage>> {
             .build()
             .expect("reqwest client")
     });
-    let bytes = client.get(url).header("Referer", "https://hdfull.love/").send().ok()?.bytes().ok()?;
-    if bytes.is_empty() {
-        return None;
+    if let Ok(resp) = client.get(url).header("Referer", "https://hdfull.love/").send() {
+        if let Ok(b) = resp.bytes() {
+            if !b.is_empty() {
+                return Some(b.to_vec());
+            }
+        }
     }
+    // 2) Fallback: curl bundled con HTTP/3 (en redes donde el TCP/TLS directo
+    //    se resetea, igual que en los backends web). Sin ventana de consola.
+    let bin = backend::bundled_curl()?;
+    let out = hidden_command(bin)
+        .args(["-sS", "-L", "--compressed", "--http3", "--max-time", "20", "-A", UA, "-H", "Referer: https://hdfull.love/", url])
+        .output()
+        .ok()?;
+    if out.status.success() && !out.stdout.is_empty() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
+fn fetch_poster_image(url: &str) -> Option<Arc<egui::ColorImage>> {
+    let bytes = poster_bytes(url)?;
     let img = image::load_from_memory(&bytes).ok()?;
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width() as usize, rgba.height() as usize);
@@ -213,6 +445,7 @@ struct App {
     poster_tx: mpsc::Sender<(String, Option<Arc<egui::ColorImage>>)>,
     poster_rx: mpsc::Receiver<(String, Option<Arc<egui::ColorImage>>)>,
     posters: HashMap<String, Option<Arc<egui::ColorImage>>>,
+    poster_retry_after: HashMap<String, std::time::Instant>,
     textures: HashMap<String, egui::TextureHandle>,
 
     query: String,
@@ -242,6 +475,15 @@ struct App {
     player_path: Option<String>,
     player_hwnd: usize,
     player_child: Option<std::process::Child>,
+    player_paused: bool,
+    player_fullscreen: bool,
+    player_scroll_pending: bool,
+    player_cmd_tx: Option<mpsc::Sender<String>>,
+    player_evt_rx: Option<mpsc::Receiver<(String, f64)>>,
+    mpv_time_pos: f64,
+    mpv_duration: f64,
+    mpv_volume: f64,
+    mpv_drag_pos: Option<f64>,
     player_rect: Option<egui::Rect>,
     pending_embed: Option<String>,
     pending_webview: Option<(String, String)>, // (embed_url, referer)
@@ -265,39 +507,50 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
         let mut style = egui::Style::default();
-        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-        style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(18.0, 9.0);
         style.visuals.dark_mode = true;
         style.visuals.override_text_color = Some(TEXT);
-        style.visuals.weak_text_color = Some(MUTED);
-        style.visuals.panel_fill = SURFACE;
-        style.visuals.window_fill = BG;
+        style.visuals.weak_text_color = Some(MUTED2);
+        style.visuals.panel_fill = BG;
+        style.visuals.window_fill = SURFACE;
         style.visuals.extreme_bg_color = BG;
-        style.visuals.faint_bg_color = BG;
+        style.visuals.faint_bg_color = SURFACE;
         style.visuals.text_edit_bg_color = Some(SURFACE);
         style.visuals.window_corner_radius = egui::CornerRadius::same(12);
-        style.visuals.hyperlink_color = ACCENT;
+        style.visuals.hyperlink_color = RED_SMALL;
         style.visuals.selection.bg_fill = ACCENT;
         style.visuals.selection.stroke = egui::Stroke::new(1.0, WHITE);
+        // Botones .btn del frontend: fondo panel2, hover #3a3a3c, activo accent.
         style.visuals.widgets.noninteractive.bg_fill = SURFACE;
         style.visuals.widgets.noninteractive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(12);
         style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, LINE);
         style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);
-        style.visuals.widgets.hovered.bg_fill = SURFACE;
-        style.visuals.widgets.hovered.weak_bg_fill = egui::Color32::TRANSPARENT;
-        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, LINE);
-        style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT);
-        style.visuals.widgets.active.bg_fill = SURFACE;
-        style.visuals.widgets.active.weak_bg_fill = egui::Color32::TRANSPARENT;
-        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, LINE);
-        style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, TEXT);
-        style.visuals.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
-        style.visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        style.visuals.widgets.inactive.bg_fill = SURFACE2;
+        style.visuals.widgets.inactive.weak_bg_fill = SURFACE2;
+        style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(12);
         style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, LINE);
         style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
-        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(24.0));
+        style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(58, 58, 60);
+        style.visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(58, 58, 60);
+        style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(12);
+        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, GHOST_BORDER);
+        style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        style.visuals.widgets.active.bg_fill = ACCENT;
+        style.visuals.widgets.active.weak_bg_fill = ACCENT;
+        style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(12);
+        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+        style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, WHITE);
+        style.visuals.widgets.open.bg_fill = SURFACE2;
+        style.visuals.widgets.open.weak_bg_fill = SURFACE2;
+        style.visuals.widgets.open.corner_radius = egui::CornerRadius::same(12);
+        style.visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, LINE);
+        style.visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
         style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
-        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
+        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
         ctx.set_style(style);
         let (tx, rx) = spawn_worker();
         let (poster_tx, poster_rx) = mpsc::channel::<(String, Option<Arc<egui::ColorImage>>)>();
@@ -308,6 +561,7 @@ impl App {
             poster_tx,
             poster_rx,
             posters: HashMap::new(),
+            poster_retry_after: HashMap::new(),
             textures: HashMap::new(),
             query: String::new(),
             scope: Scope::All,
@@ -334,6 +588,15 @@ impl App {
             player_path: find_player(),
             player_hwnd: 0,
             player_child: None,
+            player_paused: false,
+            player_fullscreen: false,
+            player_scroll_pending: false,
+            player_cmd_tx: None,
+            player_evt_rx: None,
+            mpv_time_pos: 0.0,
+            mpv_duration: 0.0,
+            mpv_volume: 100.0,
+            mpv_drag_pos: None,
             player_rect: None,
             pending_embed: None,
             pending_webview: None,
@@ -397,6 +660,30 @@ impl App {
     }
 
     fn poll(&mut self) {
+        let mpv_exited = match &mut self.player_child {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            None => false,
+        };
+        if mpv_exited {
+            log_dbg("mpv salio (try_wait Some)");
+            self.stop_player();
+            self.status_msg = "El reproductor (mpv) se cerró".to_string();
+        }
+        let mut mpv_events: Vec<(String, f64)> = Vec::new();
+        if let Some(rx) = &self.player_evt_rx {
+            while let Ok(ev) = rx.try_recv() {
+                mpv_events.push(ev);
+            }
+        }
+        for (kind, val) in mpv_events {
+            match kind.as_str() {
+                "time" => self.mpv_time_pos = val,
+                "duration" => self.mpv_duration = val,
+                "pause" => self.player_paused = val > 0.5,
+                "volume" => self.mpv_volume = val,
+                _ => {}
+            }
+        }
         while let Ok(resp) = self.rx.try_recv() {
             self.pending = false;
             match resp {
@@ -491,14 +778,17 @@ impl App {
                 }
                 Resp::Direct(Ok(src)) => match src {
                     Some(url) => {
-                        self.pending_embed = Some(url);
+                        log_dbg(&format!("direct OK src={}", &url[..url.len().min(90)]));
+                        self.player_scroll_pending = true; self.pending_embed = Some(url);
                         self.status_msg = "Cargando reproductor en la app…".to_string();
                     }
                     None => {
+                        log_dbg("direct None: sin medio directo extraíble");
                         self.status_msg = "Este servidor no expone medio directo; se abre su reproductor web".to_string();
                     }
                 },
                 Resp::Direct(Err(e)) => {
+                    log_dbg(&format!("direct Err {}", e));
                     self.status_msg = format!("No se pudo preparar el vídeo: {}", e);
                 }
                 Resp::Report(Ok(())) => {
@@ -512,7 +802,13 @@ impl App {
             }
         }
         while let Ok((url, img)) = self.poster_rx.try_recv() {
-            self.posters.insert(url, img);
+            if img.is_some() {
+                self.posters.insert(url, img);
+            } else {
+                // Fallo: no cachear el None para siempre; reintentar en 10 s.
+                self.posters.remove(&url);
+                self.poster_retry_after.insert(url, std::time::Instant::now() + Duration::from_secs(10));
+            }
         }
     }
 
@@ -533,6 +829,12 @@ impl App {
         if url.is_empty() || self.posters.contains_key(url) {
             return;
         }
+        if let Some(t) = self.poster_retry_after.get(url) {
+            if *t > std::time::Instant::now() {
+                return;
+            }
+        }
+        self.poster_retry_after.remove(url);
         self.posters.insert(url.to_string(), None);
         let tx = self.poster_tx.clone();
         let url_owned = url.to_string();
@@ -558,29 +860,28 @@ impl App {
             }
         }
         if !painted {
-            ui.painter().rect_filled(rect, 8.0, egui::Color32::from_rgb(24, 24, 30));
+            ui.painter().rect_filled(rect, 24.0, egui::Color32::from_rgb(24, 24, 30));
         }
-        // Oscurecer zona inferior y titular encima (estilo streaming)
-        let mid_top = rect.min.y + height * 0.45;
-        ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(rect.min.x, mid_top), rect.max), 0.0, egui::Color32::from_black_alpha(110));
-        let low_top = rect.min.y + height * 0.72;
-        ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(rect.min.x, low_top), rect.max), 0.0, egui::Color32::from_black_alpha(120));
-        if let Some(sub) = subtitle {
-            ui.painter().text(
-                egui::pos2(rect.min.x + 18.0, rect.max.y - 52.0),
-                egui::Align2::LEFT_BOTTOM,
-                sub,
-                egui::FontId::proportional(15.0),
-                egui::Color32::from_rgb(200, 205, 215),
-            );
+        // Esquinas redondeadas (24px): recortes con el fondo del panel.
+        {
+            let r = 24.0f32;
+            let corners = [
+                (egui::pos2(rect.min.x, rect.min.y), egui::pos2(rect.min.x + r, rect.min.y + r), -90.0f32, -180.0f32),
+                (egui::pos2(rect.max.x, rect.min.y), egui::pos2(rect.max.x - r, rect.min.y + r), -90.0f32, 0.0f32),
+                (egui::pos2(rect.max.x, rect.max.y), egui::pos2(rect.max.x - r, rect.max.y - r), 0.0f32, 90.0f32),
+                (egui::pos2(rect.min.x, rect.max.y), egui::pos2(rect.min.x + r, rect.max.y - r), 90.0f32, 180.0f32),
+            ];
+            for (corner, center, a0, a1) in corners {
+                let mut pts = vec![corner];
+                let steps = 8;
+                for i in 0..=steps {
+                    let a = (a0 + (a1 - a0) * (i as f32 / steps as f32)).to_radians();
+                    pts.push(egui::pos2(center.x + r * a.cos(), center.y + r * a.sin()));
+                }
+                ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::convex_polygon(pts, BG, egui::Stroke::NONE)));
+            }
         }
-        ui.painter().text(
-            egui::pos2(rect.min.x + 18.0, rect.max.y - 14.0),
-            egui::Align2::LEFT_BOTTOM,
-            title,
-            egui::FontId::proportional(30.0),
-            egui::Color32::WHITE,
-        );
+        let _ = (title, subtitle); // título/subtítulo ya no se pintan sobre el banner
     }
 
     fn paint_cover(&self, ui: &egui::Ui, tex_id: egui::TextureId, tsize: egui::Vec2, rect: egui::Rect) {
@@ -593,9 +894,10 @@ impl App {
             uv_min.x = (1.0 - vw) / 2.0;
             uv_max.x = 1.0 - (1.0 - vw) / 2.0;
         } else {
+            // Recorte desde arriba (object-position: top center): no cortar cabezas.
             let vh = img_aspect / rect_aspect;
-            uv_min.y = (1.0 - vh) / 2.0;
-            uv_max.y = 1.0 - (1.0 - vh) / 2.0;
+            uv_min.y = 0.0;
+            uv_max.y = vh;
         }
         ui.painter().image(tex_id, rect, egui::Rect::from_min_max(uv_min, uv_max), egui::Color32::WHITE);
     }
@@ -604,14 +906,14 @@ impl App {
         self.ensure_poster(url);
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
         if let Some(tex) = self.textures.get(url) {
-            ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
+            self.paint_cover(ui, tex.id(), egui::vec2(tex.size()[0] as f32, tex.size()[1] as f32), rect);
             return resp;
         }
         if let Some(Some(img)) = self.posters.get(url) {
             let tex = ctx.load_texture(url.to_string(), (**img).clone(), egui::TextureOptions::default());
             self.textures.insert(url.to_string(), tex);
             if let Some(tex) = self.textures.get(url) {
-                ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
+                self.paint_cover(ui, tex.id(), egui::vec2(tex.size()[0] as f32, tex.size()[1] as f32), rect);
                 return resp;
             }
         }
@@ -620,65 +922,123 @@ impl App {
         resp
     }
 
-    fn item_cell(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, item: &Item) {
+    fn item_cell(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, item: &Item, cell_w: f32) {
         ui.vertical(|ui| {
-            ui.set_width(150.0);
+            ui.set_width(cell_w);
             let poster_url = item.poster.clone();
             let path = item.path.clone();
-            // Póster 2:3 (150 x 225)
-            let resp = self.show_poster(ui, ctx, &poster_url, 150.0, 225.0);
+            // Póster 2:3 al ancho de la celda (responsive según la ventana)
+            let resp = self.show_poster(ui, ctx, &poster_url, cell_w, cell_w * 1.5);
             let rect = resp.rect;
             let p = ui.painter();
-            // Fondo sólido distinto por película
-            let bg = poster_bg(&path);
-            p.rect_filled(rect, 12.0, bg);
-            // Título dentro, arriba a la izquierda
-            let title_text = if item.title.chars().count() > 24 {
-                format!("{}…", item.title.chars().take(24).collect::<String>())
-            } else {
-                item.title.clone()
-            };
-            p.text(egui::pos2(rect.left() + 12.0, rect.top() + 12.0), egui::Align2::LEFT_TOP, title_text, egui::FontId::proportional(17.0), TEXT);
-            // Botón de play: círculo 36px, abajo a la izquierda 12px del borde
-            let hover = resp.hovered();
-            let play_fill = if hover { ACCENT } else { egui::Color32::WHITE };
-            let play_tri = if hover { TEXT } else { egui::Color32::BLACK };
-            let cx = rect.left() + 12.0 + 18.0;
-            let cy = rect.bottom() - 12.0 - 18.0;
-            p.circle_filled(egui::pos2(cx, cy), 18.0, play_fill);
-            p.text(egui::pos2(cx, cy), egui::Align2::CENTER_CENTER, "▶", egui::FontId::proportional(14.0), play_tri);
+            // Fondo sólido por película SOLO si aún no hay portada cargada
+            // (pintarlo siempre tapaba la imagen ya descargada).
+            if !self.textures.contains_key(&poster_url) {
+                let bg = poster_bg(&path);
+                p.rect_filled(rect, 12.0, bg);
+            }
+            // Sin título ni degradado sobre la portada: solo el botón de play.
+            // Botón de play SOLO al pasar el ratón por encima de la tarjeta.
+            if resp.hovered() {
+                let play_r = (cell_w * 0.14).clamp(18.0, 30.0);
+                let cx = rect.left() + 12.0 + play_r;
+                let cy = rect.bottom() - 12.0 - play_r;
+                p.circle_filled(egui::pos2(cx, cy), play_r, ACCENT);
+                p.text(egui::pos2(cx, cy), egui::Align2::CENTER_CENTER, "▶", egui::FontId::proportional(play_r * 0.8), WHITE);
+            }
             if resp.clicked() {
                 let p = path.clone();
                 self.open_detail(&p);
             }
-            // Debajo del póster: estrella + nota (12px semibold) y idiomas en gris
-            let mut below = String::new();
-            if let Some(r) = &item.rating {
-                below.push_str(&format!("★ {} ", r));
-            }
-            if !item.languages.is_empty() {
-                if !below.is_empty() { below.push_str(" · "); }
-                below.push_str(&item.languages.join(" · "));
-            }
-            if !below.is_empty() {
-                p.text(egui::pos2(rect.left() + 12.0, rect.bottom() + 6.0), egui::Align2::LEFT_TOP, below, egui::FontId::proportional(12.0), TEXT);
-            }
+            // Sin texto debajo del póster.
         });
     }
 
     fn item_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, items: &[Item]) {
-        let per_row = ((ui.available_width() / 170.0) as usize).clamp(2, 8);
-        for chunk in items.chunks(per_row) {
-            ui.horizontal(|ui| {
-                for item in chunk {
+        // Rejilla responsive con márgenes laterales fijos (24px): las columnas
+        // se recalculan con el ancho disponible al redimensionar la ventana y
+        // ninguna celda se parte a la derecha: si no cabe entera, baja de fila
+        // (horizontal_wrapped) ocupando su fila completa.
+        let side = 24.0f32;
+        let avail = (ui.available_width() - 2.0 * side).max(200.0);
+        let gap = 20.0f32;
+        let min_cell = 190.0f32;
+        let cols = (((avail + gap) / (min_cell + gap)) as usize).clamp(2, 10);
+        let cell_w = ((avail - gap * (cols - 1) as f32) / cols as f32).max(120.0);
+        for chunk in items.chunks(cols) {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(side);
+                for (i, item) in chunk.iter().enumerate() {
                     let item = item.clone();
-                    self.item_cell(ui, ctx, &item);
-                    ui.add_space(20.0);
+                    self.item_cell(ui, ctx, &item, cell_w);
+                    if i + 1 < chunk.len() {
+                        ui.add_space(gap);
+                    }
                 }
             });
-            ui.add_space(36.0);
+            ui.add_space(20.0);
         }
-    }\n    fn play_link(&mut self, link: &backend::Link) {
+    }
+    fn mpv_cmd(&self, json: String) {
+        log_dbg(&format!("mpv_cmd {}", &json[..json.len().min(90)]));
+        // Teclas directas a la ventana hija de mpv (PostMessage nunca bloquea):
+        // ESPACIO pausa, LEFT/RIGHT seek 5s, UP/DOWN volumen ±2. El IPC puede
+        // quedar bloqueado en escrituras (pipe modo mensaje); las teclas no.
+        #[cfg(windows)]
+        let child = find_mpv_child(self.player_hwnd);
+        #[cfg(not(windows))]
+        let child = 0usize;
+        if child != 0 {
+            if json.contains("\"pause\"") {
+                // Toggle inmediato por tecla + absoluto por IPC mas abajo
+                // (si el IPC llega, fija el estado deseado exacto).
+                send_key_to_player(child, 0x20);
+            } else if json.contains("absolute") {
+                // Slider: delta por teclas desde la posicion conocida
+                // (observe_property); el seek absoluto por IPC de abajo
+                // corrige exacto si llega a mpv.
+                if let Some(target) = json.split("\"seek\",").nth(1).and_then(|r| r.split(',').next()).and_then(|t| t.trim().parse::<f64>().ok()) {
+                    let steps = (((target - self.mpv_time_pos) / 5.0).round() as i32).clamp(-200, 200);
+                    let vk = if steps >= 0 { 0x27 } else { 0x25 };
+                    log_dbg(&format!("mpv_cmd teclas seek abs -> {:.0} (pasos {})", target, steps));
+                    for _ in 0..steps.abs() {
+                        send_key_to_player(child, vk);
+                    }
+                }
+            } else if json.contains("\"seek\",-10") {
+                send_key_to_player(child, 0x25);
+                send_key_to_player(child, 0x25);
+                return;
+            } else if json.contains("\"seek\",10") {
+                send_key_to_player(child, 0x27);
+                send_key_to_player(child, 0x27);
+                return;
+            } else if json.contains("\"volume\"") {
+                let v: f64 = json
+                    .split("\"volume\",")
+                    .nth(1)
+                    .and_then(|r| r.trim_start_matches(|c: char| !(c.is_ascii_digit() || c == '-')).split(',').next())
+                    .and_then(|t| t.trim().trim_end_matches('}').parse().ok())
+                    .unwrap_or(self.mpv_volume);
+                let diff = v - self.mpv_volume;
+                let vk = if diff >= 0.0 { 0x26 } else { 0x28 };
+                let presses = ((diff.abs() / 2.0).round() as i32).clamp(1, 10);
+                log_dbg(&format!("mpv_cmd teclas volumen -> {:.0} (teclas {})", v, presses));
+                for _ in 0..presses {
+                    send_key_to_player(child, vk);
+                }
+                return;
+            }
+        }
+        if let Some(tx) = &self.player_cmd_tx {
+            let _ = tx.send(json);
+            return;
+        }
+        log_dbg("mpv_cmd SIN PIPE y sin efecto por teclas");
+    }
+    fn play_link(&mut self, link: &backend::Link) {
+        log_dbg(&format!("play_link {} captcha={} embed={:?}", link.provider_name, link.requires_captcha, link.embed_url.as_deref().unwrap_or("")));
+        self.stop_player();
         if link.requires_captcha {
             if let Some(url) = &link.embed_url {
                 let referer = self
@@ -686,6 +1046,7 @@ impl App {
                     .as_ref()
                     .map(|d| format!("https://hdfull.love{}", d.path))
                     .unwrap_or_else(|| "https://hdfull.love/".to_string());
+                self.player_scroll_pending = true;
                 self.pending_webview = Some((url.clone(), referer));
                 self.status_msg = format!("Cargando {} en la app (resuelve su captcha ahí dentro)…", link.provider_name);
             }
@@ -705,6 +1066,19 @@ impl App {
             self.webview_fullscreen = false;
             self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
+        self.player_paused = false;
+        if self.player_fullscreen {
+            self.player_fullscreen = false;
+            self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        // Limpiar canales IPC: sin esto el hilo anterior queda vivo sondeando
+        // un pipe muerto y mpv_cmd enviaba a un canal sin reproductor.
+        self.player_cmd_tx = None;
+        self.player_evt_rx = None;
+        self.mpv_time_pos = 0.0;
+        self.mpv_duration = 0.0;
+        self.mpv_volume = 100.0;
+        self.mpv_drag_pos = None;
         if let Some(mut child) = self.player_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -758,6 +1132,7 @@ impl App {
                 )
             };
             if hwnd.is_null() {
+                log_dbg("start_embedded: hwnd null");
                 self.status_msg = "No se pudo incrustar el reproductor; se abre fuera".to_string();
                 if !play_in_player(url) {
                     open_external(url);
@@ -766,6 +1141,7 @@ impl App {
             }
             self.player_hwnd = hwnd as usize;
             let Some(player) = self.player_path.clone() else {
+                log_dbg("start_embedded: sin player_path (mpv no encontrado)");
                 unsafe {
                     w32::DestroyWindow(hwnd);
                 }
@@ -774,18 +1150,30 @@ impl App {
                 self.status_msg = "Sin mpv/VLC instalado: se abre en el navegador".to_string();
                 return;
             };
+            let pipe_path = format!(r"\\.\pipe\nueva-web-mpv-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
             let spawned = hidden_command(&player)
                 .arg(format!("--wid={}", hwnd as isize))
+                .arg("--osc=yes")
+                .arg("--input-vo-keyboard=yes")
+                .arg(format!("--input-ipc-server={}", pipe_path))
                 .arg(url)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn();
             match spawned {
                 Ok(child) => {
+                    log_dbg(&format!("start_embedded: mpv pid={} player={} rect={:?}", child.id(), player, self.player_rect));
                     self.player_child = Some(child);
+                    self.player_paused = false;
+                    let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+                    let (evt_tx, evt_rx) = mpsc::channel::<(String, f64)>();
+                    spawn_mpv_ipc(pipe_path, cmd_rx, evt_tx);
+                    self.player_cmd_tx = Some(cmd_tx);
+                    self.player_evt_rx = Some(evt_rx);
                     self.status_msg = "Reproduciendo en la app…".to_string();
                 }
                 Err(_) => {
+                    log_dbg("start_embedded: spawn mpv falló");
                     unsafe {
                         w32::DestroyWindow(hwnd);
                     }
@@ -806,6 +1194,12 @@ impl App {
         #[cfg(windows)]
         if self.player_hwnd != 0 {
             if let Some(r) = self.player_rect {
+                if r.bottom() < 10.0 || r.top() > self.screen_rect.height() - 10.0 {
+                    unsafe {
+                        w32::ShowWindow(self.player_hwnd as *mut std::ffi::c_void, 0);
+                    }
+                    return;
+                }
                 unsafe {
                     w32::SetWindowPos(
                         self.player_hwnd as *mut std::ffi::c_void,
@@ -874,11 +1268,13 @@ impl App {
                 .build_as_child(frame)
             {
                 Ok(wv) => {
+                    log_dbg(&format!("webview creado OK bounds={:?}", r));
                     self.webview = Some(wv);
                     self.webview_rect = Some(r);
                     self.status_msg = "Reproduciendo en la app…".to_string();
                 }
                 Err(_) => {
+                    log_dbg("webview crear falló");
                     open_external(url);
                     self.status_msg = "WebView2 no disponible; se abre en el navegador".to_string();
                 }
@@ -896,6 +1292,14 @@ impl App {
         let effective = if self.webview_fullscreen { Some(self.screen_rect) } else { self.player_rect };
         #[cfg(windows)]
         if let (Some(wv), Some(r)) = (&self.webview, effective) {
+            if r.bottom() < 10.0 || r.top() > self.screen_rect.height() - 10.0 {
+                // Fuera de la zona visible: encoger a 1x1 (oculto) sin tocar la caché.
+                let _ = wv.set_bounds(wry::Rect {
+                    position: wry::dpi::LogicalPosition::new(0, 0).into(),
+                    size: wry::dpi::LogicalSize::new(1, 1).into(),
+                });
+                return;
+            }
             if self.webview_rect != Some(r) {
                 let _ = wv.set_bounds(wry::Rect {
                     position: wry::dpi::LogicalPosition::new(r.min.x as i32, r.min.y as i32).into(),
@@ -967,25 +1371,24 @@ impl eframe::App for App {
         }
 
         egui::TopBottomPanel::top("header")
-            .frame(egui::Frame::default().fill(egui::Color32::from_rgb(8, 8, 10)).inner_margin(egui::Margin::same(12)))
+            .frame(egui::Frame::default().fill(BG).inner_margin(egui::Margin::symmetric(20, 10)))
             .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Nueva").strong().size(20.0).color(egui::Color32::WHITE));
-                ui.label(egui::RichText::new("Web").strong().size(20.0).color(ACCENT));
+                ui.label(egui::RichText::new("NUEVA WEB").strong().size(24.0).color(ACCENT));
                 let resp = ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(420.0).hint_text("Buscar películas y series…"));
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.add(egui::Button::new(egui::RichText::new("Buscar").strong()).fill(ACCENT)).clicked() || enter {
+                if ui.add(primary_btn("Buscar")).clicked() || enter {
                     self.submit_search();
                 }
                 ui.separator();
-                let inicio = ui.selectable_label(self.nav == Nav::Inicio, "Inicio");
+                let inicio = nav_btn(ui, "Inicio", self.nav == Nav::Inicio);
                 if inicio.clicked() {
                     self.stop_player();
                     self.nav = Nav::Inicio;
                     self.scope = Scope::All;
                     self.view = View::Home;
                 }
-                let pelis = ui.selectable_label(self.nav == Nav::Peliculas, "Películas");
+                let pelis = nav_btn(ui, "Películas", self.nav == Nav::Peliculas);
                 if pelis.clicked() {
                     self.stop_player();
                     self.nav = Nav::Peliculas;
@@ -994,7 +1397,7 @@ impl eframe::App for App {
                     self.listing_page = 1;
                     self.send(Req::Listing("peliculas".to_string(), 1), "Cargando Películas…");
                 }
-                let series = ui.selectable_label(self.nav == Nav::Series, "Series");
+                let series = nav_btn(ui, "Series", self.nav == Nav::Series);
                 if series.clicked() {
                     self.stop_player();
                     self.nav = Nav::Series;
@@ -1030,6 +1433,70 @@ impl eframe::App for App {
             }
         });
 
+        // Controles propios siempre visibles (panel inferior fijo): el OSC de
+        // mpv no se dispara de forma fiable al ir incrustado con --wid.
+        if self.player_child.is_some() || self.webview.is_some() {
+            egui::TopBottomPanel::bottom("player_controls")
+                .frame(egui::Frame::default().fill(SURFACE).inner_margin(egui::Margin::symmetric(8, 6)))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if self.player_child.is_some() {
+                            ui.label(egui::RichText::new(fmt_time(self.mpv_drag_pos.unwrap_or(self.mpv_time_pos))).color(MUTED2).size(12.5));
+                            let mut tv = self.mpv_drag_pos.unwrap_or(self.mpv_time_pos);
+                            let sresp = ui.add_sized([420.0, 24.0], egui::Slider::new(&mut tv, 0.0..=self.mpv_duration.max(0.0)).show_value(false));
+                            if sresp.dragged() {
+                                self.mpv_drag_pos = Some(tv);
+                            }
+                            if sresp.drag_stopped() {
+                                self.mpv_cmd(format!("{{\"command\":[\"seek\",{},\"absolute\"]}}", tv));
+                                self.mpv_time_pos = tv;
+                                self.mpv_drag_pos = None;
+                            }
+                            ui.label(egui::RichText::new(fmt_time(self.mpv_duration)).color(MUTED2).size(12.5));
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if self.player_child.is_some() {
+                            let pause_label = if self.player_paused { "Reanudar" } else { "Pausar" };
+                            if ui.add(pill_btn(pause_label)).clicked() {
+                                let target = !self.player_paused;
+                                self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"pause\",{}]}}", target));
+                                self.player_paused = target;
+                            }
+                            if ui.add(pill_btn("-10 s")).clicked() {
+                                self.mpv_cmd("{\"command\":[\"seek\",-10,\"relative\"]}".to_string());
+                            }
+                            if ui.add(pill_btn("+10 s")).clicked() {
+                                self.mpv_cmd("{\"command\":[\"seek\",10,\"relative\"]}".to_string());
+                            }
+                            if ui.add(pill_btn("Vol -")).clicked() {
+                                let v = (self.mpv_volume - 10.0).clamp(0.0, 130.0);
+                                self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v));
+                                self.mpv_volume = v;
+                            }
+                            if ui.add(pill_btn("Vol +")).clicked() {
+                                let v = (self.mpv_volume + 10.0).clamp(0.0, 130.0);
+                                self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v));
+                                self.mpv_volume = v;
+                            }
+                            let fs_label = if self.player_fullscreen { "Salir de pantalla completa" } else { "Pantalla completa" };
+                            if ui.add(pill_btn(fs_label)).clicked() {
+                                self.player_fullscreen = !self.player_fullscreen;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.player_fullscreen));
+                            }
+                        }
+                        if self.webview.is_some() {
+                            let fs_label = if self.webview_fullscreen { "Salir de pantalla completa" } else { "Pantalla completa" };
+                            if ui.add(pill_btn(fs_label)).clicked() {
+                                self.webview_fullscreen = !self.webview_fullscreen;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.webview_fullscreen));
+                            }
+                            ui.label(egui::RichText::new("El captcha y los botones del vídeo son del propio servidor (PowVideo/Streamplay)").color(MUTED).small());
+                        }
+                    });
+                });
+        }
+
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 match self.view {
@@ -1048,10 +1515,10 @@ impl eframe::App for App {
                             ui.add_space(8.0);
                             ui.checkbox(&mut self.remember_creds, "Guardar en .env junto a la app (texto plano)");
                             ui.add_space(6.0);
-                            if ui.add(egui::Button::new(egui::RichText::new("Entrar").strong()).fill(ACCENT)).clicked() || enter {
+                            if ui.add(primary_btn("Entrar")).clicked() || enter {
                                 self.submit_login();
                             }
-                            if self.configured && ui.button("Cancelar").clicked() {
+                            if self.configured && ui.add(pill_btn("Cancelar")).clicked() {
                                 self.view = View::Home;
                             }
                         });
@@ -1117,7 +1584,7 @@ impl eframe::App for App {
                                 ui.label(egui::RichText::new("Sin resultados en este apartado.").color(MUTED));
                             });
                         }
-                        if self.listing_has_next && ui.add(egui::Button::new(egui::RichText::new("Ver más").strong()).fill(ACCENT)).clicked() {
+                        if self.listing_has_next && ui.add(primary_btn("Ver más")).clicked() {
                             self.listing_page += 1;
                             let key = self.listing_key.clone();
                             let page = self.listing_page;
@@ -1125,10 +1592,12 @@ impl eframe::App for App {
                         }
                     }
                     View::Detail => {
-                        if ui.button("← Volver").clicked() {
+                        let back_label = if self.detail.as_ref().map(|d| d.kind.as_str()) == Some("movie") { "← Películas" } else { "← Series" };
+                        if nav_btn(ui, back_label, false).clicked() {
                             self.stop_player();
                             self.view = if self.last_view == View::Detail { View::Home } else { self.last_view };
                         }
+                        ui.add_space(10.0);
                         if self.detail.is_none() {
                             ui.add_space(48.0);
                             ui.vertical_centered(|ui| {
@@ -1159,9 +1628,10 @@ impl App {
         let year = d.year;
         let imdb_rating = d.imdb_rating;
         let imdb_id = d.imdb_id.clone();
-        let genres = d.genres.join(", ");
-        let directors = d.directors.join(", ");
-        let actors = d.actors.join(", ");
+        let clean_list = |v: &Vec<String>| v.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+        let genres_list = clean_list(&d.genres);
+        let directors = clean_list(&d.directors).join(", ");
+        let actors = clean_list(&d.actors).join(", ");
         let status = d.status.clone();
         let kind = d.kind.clone();
         let path = d.path.clone();
@@ -1186,27 +1656,85 @@ impl App {
             })
             .map(|(i, _)| i);
 
-        // Hero estilo streaming: backdrop (fanart) + título y botón reproducir
+        // Contenedor centrado (máx. 980px) con márgenes amplios, sobre negro puro.
+        let center_margin = ((ui.available_width() - 980.0) / 2.0).max(0.0);
+        ui.horizontal(|ui| {
+            ui.add_space(center_margin);
+            ui.vertical(|ui| {
+                ui.set_width(980.0);
+        // Banner limpio (sin degradados ni texto encima), metadatos, título y acciones
         if !poster.is_empty() {
             let fanart = fanart_url(&poster);
             let hero_url = if fanart.is_empty() { poster.clone() } else { fanart };
             let width = ui.available_width();
             let height = (width * 9.0 / 16.0).clamp(180.0, 340.0);
             self.show_backdrop(ui, ctx, &hero_url, width, height, &title, subtitle.as_deref());
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if let Some(idx) = best_idx {
-                    if ui.add(egui::Button::new(egui::RichText::new("▶ Reproducir").strong()).fill(ACCENT).min_size(egui::vec2(170.0, 38.0))).clicked() {
-                        let link = self.detail.as_ref().unwrap().links[idx].clone();
-                        self.play_link(&link);
-                    }
+        }
+        ui.add_space(16.0);
+        {
+            let kind_label = if kind == "movie" { "ESTRENO" } else if kind == "episode" { "EPISODIO" } else { "SERIE" };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(kind_label).strong().size(13.0).color(RED_SMALL));
+                if let Some(y) = year {
+                    ui.label(egui::RichText::new("·").color(MUTED));
+                    ui.label(egui::RichText::new(y.to_string()).size(15.0));
                 }
-                if has_trailer && ui.button("Tráiler").clicked() {
-                    self.tab = DetailTab::Trailer;
+                if let Some(r) = imdb_rating {
+                    ui.label(egui::RichText::new("·").color(MUTED));
+                    ui.label(egui::RichText::new(format!("★ {:.1}", r)).size(15.0));
+                }
+                if !genres_list.is_empty() {
+                    ui.label(egui::RichText::new("·").color(MUTED));
+                    ui.label(egui::RichText::new(genres_list.join(", ")).size(15.0).color(DESC_TEXT));
                 }
             });
-            ui.add_space(10.0);
         }
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(&title).strong().size(40.0).color(WHITE));
+        if let Some(sub) = &subtitle {
+            if !sub.is_empty() {
+                ui.label(egui::RichText::new(sub).strong().size(20.0).color(MUTED2));
+            }
+        }
+        ui.add_space(14.0);
+        ui.horizontal_wrapped(|ui| {
+            if let Some(idx) = best_idx {
+                if ui.add(egui::Button::new(egui::RichText::new("▶ Reproducir").strong().size(16.0).color(WHITE)).fill(ACCENT).corner_radius(egui::CornerRadius::same(24)).min_size(egui::vec2(170.0, 48.0))).clicked() {
+                    let link = self.detail.as_ref().unwrap().links[idx].clone();
+                    self.play_link(&link);
+                }
+            }
+            if has_trailer && ui.add(pill_btn("Tráiler")).clicked() {
+                self.tab = DetailTab::Trailer;
+            }
+            if let Some(id) = &imdb_id {
+                let url = format!("https://imdb.com/title/{}", id);
+                if ui.add(ghost_link_btn("IMDb ↗")).clicked() {
+                    open_external(&url);
+                }
+            }
+            if let Some(prev) = &prev_episode {
+                let p = prev.clone();
+                if ui.add(pill_btn("« Previo")).clicked() {
+                    self.open_detail(&p);
+                }
+            }
+            if kind == "episode" && ui.add(pill_btn("Lista de episodios")).clicked() {
+                self.open_detail(&format!("/serie/{}", perma));
+            }
+            if let Some(next) = &next_episode {
+                let n = next.clone();
+                if ui.add(pill_btn("Siguiente »")).clicked() {
+                    self.open_detail(&n);
+                }
+            }
+            if ui.add(ghost_link_btn("Ver en HDFull ↗")).clicked() {
+                open_external(&format!("https://hdfull.love{}", path));
+            }
+        });
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(14.0);
 
         // Área del reproductor incrustado (mpv con --wid / WebView2): ajuste
         // contain al ancho Y alto visibles de la ventana, sin desbordar ni
@@ -1222,86 +1750,47 @@ impl App {
                 }
                 let (prect, _presp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
                 self.player_rect = Some(prect);
+                if self.player_scroll_pending {
+                    self.player_scroll_pending = false;
+                    ui.scroll_to_rect(prect, Some(egui::Align::Center));
+                }
                 self.sync_player_window();
                 self.sync_webview_bounds();
             });
+            // Controles de mpv: panel inferior fijo en update() (siempre visible).
             ui.add_space(10.0);
         } else {
             self.player_rect = None;
         }
 
         ui.horizontal_top(|ui| {
-            self.show_poster(ui, ctx, &poster, 170.0, 250.0);
+            self.show_poster(ui, ctx, &poster, 240.0, 360.0);
             ui.vertical(|ui| {
-                if poster.is_empty() {
-                    ui.label(egui::RichText::new(&title).strong().size(27.0));
-                    if let Some(sub) = &subtitle {
-                        ui.label(egui::RichText::new(sub).color(MUTED).italics());
-                    }
-                }
-                ui.add_space(4.0);
-                let meta_row = |ui: &mut egui::Ui, label: &str, value: String| {
-                    if value.is_empty() {
-                        return;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(label).color(MUTED));
-                        ui.label(egui::RichText::new(value).strong());
-                    });
-                };
-                if let Some(y) = year {
-                    meta_row(ui, "Año:", y.to_string());
-                }
-                if let Some(r) = imdb_rating {
-                    let mut text = format!("★ {:.1}", r);
-                    if let Some(id) = &imdb_id {
-                        text.push_str(&format!(" (tt{})", id.trim_start_matches("tt")));
-                    }
-                    meta_row(ui, "IMDB:", text);
-                }
-                if !genres.is_empty() {
-                    meta_row(ui, "Género:", genres.clone());
-                }
+                ui.label(egui::RichText::new("Sinopsis").strong().size(22.0).color(WHITE));
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(egui::RichText::new(&description).color(DESC_TEXT).size(17.0)).wrap_mode(egui::TextWrapMode::Wrap));
                 if !directors.is_empty() {
-                    meta_row(ui, "Director:", directors.clone());
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Director:").color(MUTED).size(15.0));
+                        ui.label(egui::RichText::new(&directors).size(15.0));
+                    });
                 }
                 if let Some(s) = &status {
-                    meta_row(ui, "Estado:", s.clone());
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Estado:").color(MUTED).size(15.0));
+                        ui.label(egui::RichText::new(s.clone()).size(15.0));
+                    });
                 }
                 if !actors.is_empty() {
-                    ui.add(egui::Label::new(egui::RichText::new(format!("Elenco: {}", actors)).color(egui::Color32::from_rgb(200, 210, 220))).wrap_mode(egui::TextWrapMode::Wrap));
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(egui::RichText::new(format!("Elenco: {}", actors)).color(DESC_TEXT).size(15.0)).wrap_mode(egui::TextWrapMode::Wrap));
                 }
-                ui.add_space(8.0);
-                ui.group(|ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(&description).color(egui::Color32::from_rgb(210, 218, 228))).wrap_mode(egui::TextWrapMode::Wrap));
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if let Some(id) = &imdb_id {
-                        let url = format!("https://imdb.com/title/{}", id);
-                        if ui.button("IMDb ↗").clicked() {
-                            open_external(&url);
-                        }
-                    }
-                    if let Some(prev) = &prev_episode {
-                        let p = prev.clone();
-                        if ui.button("« Previo").clicked() {
-                            self.open_detail(&p);
-                        }
-                    }
-                    if kind == "episode" && ui.button("Lista de episodios").clicked() {
-                        self.open_detail(&format!("/serie/{}", perma));
-                    }
-                    if let Some(next) = &next_episode {
-                        let n = next.clone();
-                        if ui.button("Siguiente »").clicked() {
-                            self.open_detail(&n);
-                        }
-                    }
-                    if ui.button("Ver en HDFull ↗").clicked() {
-                        open_external(&format!("https://hdfull.love{}", path));
-                    }
-                });
+
+            });
+        });
+
             });
         });
 
@@ -1351,14 +1840,14 @@ impl App {
         // Pestañas Trailer / Online / Descargas
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if has_trailer && ui.selectable_label(self.tab == DetailTab::Trailer, "Trailer").clicked() {
+            if has_trailer && tab_btn(ui, "Trailer", self.tab == DetailTab::Trailer).clicked() {
                 self.tab = DetailTab::Trailer;
             }
-            if has_streams && ui.selectable_label(self.tab == DetailTab::Online, "Online").clicked() {
+            if has_streams && tab_btn(ui, "Online", self.tab == DetailTab::Online).clicked() {
                 self.tab = DetailTab::Online;
                 self.fix_lang_for_tab();
             }
-            if has_downloads && ui.selectable_label(self.tab == DetailTab::Downloads, "Descargas").clicked() {
+            if has_downloads && tab_btn(ui, "Descargas", self.tab == DetailTab::Downloads).clicked() {
                 self.tab = DetailTab::Downloads;
                 self.fix_lang_for_tab();
             }
@@ -1373,9 +1862,10 @@ impl App {
                 };
                 ui.label("Tráiler oficial (YouTube)");
                 ui.horizontal(|ui| {
-                    if ui.button("▶ Ver tráiler").clicked() {
+                    if ui.add(pill_btn("▶ Ver tráiler")).clicked() {
                         let url = embed.or(trailer).unwrap_or_default();
                         if !url.is_empty() {
+                            self.stop_player();
                             if !play_in_player(&url) {
                                 open_external(&url);
                             }
@@ -1504,7 +1994,7 @@ impl App {
         }
         for link in &links {
             let link = link.clone();
-            ui.group(|ui| {
+            egui::Frame::default().fill(SURFACE).stroke(egui::Stroke::new(1.0, LINE)).corner_radius(egui::CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("[{}]", link.lang));
                 ui.label(format!("{} · {}", link.lang_label, link.provider_name));
@@ -1517,15 +2007,15 @@ impl App {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("⚠").on_hover_text("Reportar enlace").clicked() {
+                    if ui.add(pill_btn("⚠")).on_hover_text("Reportar enlace").clicked() {
                         let typ = if self.detail.as_ref().map(|x| x.kind.as_str()) == Some("episode") { "episode" } else { "movie" };
                         self.report_for = Some((typ.to_string(), link.id_raw.clone(), format!("{} · {} · {}", link.provider_name, link.lang_label, link.quality_label)));
                     }
-                    if ui.button("↗").on_hover_text("Abrir fuera (vía HDFull)").clicked() {
+                    if ui.add(pill_btn("↗")).on_hover_text("Abrir fuera (vía HDFull)").clicked() {
                         open_external(&link.ext_url);
                     }
                     let play_label = if type_key == "s" { "▶ Ver" } else { "Abrir" };
-                    if ui.add(egui::Button::new(egui::RichText::new(play_label).strong()).fill(ACCENT)).clicked() {
+                    if ui.add(small_primary_btn(play_label)).clicked() {
                         if type_key == "s" {
                             self.play_link(&link);
                         } else if let Some(url) = &link.watch_url {
