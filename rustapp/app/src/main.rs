@@ -15,6 +15,7 @@
 // Uso:  nueva-web-app.exe            (venta normal)
 //       nueva-web-app.exe --selftest (prueba de backend sin ventana)
 mod backend;
+mod mpv_embed;
 
 use backend::{Detail, Episode, Item, Section, State};
 use eframe::egui;
@@ -158,6 +159,13 @@ type WebViewBox = ();
 mod w32 {
     use std::ffi::c_void;
     pub type HWND = *mut c_void;
+    #[repr(C)]
+    pub struct RECT {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
     extern "system" {
         pub fn CreateWindowExW(ex_style: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: *mut c_void, inst: *mut c_void, param: *mut c_void) -> HWND;
         pub fn DestroyWindow(hwnd: HWND) -> i32;
@@ -170,6 +178,7 @@ mod w32 {
         pub fn IsChild(parent: HWND, child: HWND) -> i32;
         pub fn GetClassNameW(hwnd: HWND, buffer: *mut u16, max_count: i32) -> i32;
         pub fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
+        pub fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     }
     pub const WS_CHILD: u32 = 0x4000_0000;
     pub const WS_VISIBLE: u32 = 0x1000_0000;
@@ -568,6 +577,34 @@ fn find_webview_widget(top_hwnd: usize) -> usize {
 #[cfg(not(windows))]
 fn find_webview_widget(_top_hwnd: usize) -> usize { 0 }
 
+/// Rect (logico) de la franja inferior del contenedor del reproductor,
+/// para situar encima la ventana overlay de controles (beta).
+#[cfg(windows)]
+fn player_strip_logical_rect(container_hwnd: usize, ppp: f32) -> Option<(f32, f32, f32, f32)> {
+    if container_hwnd == 0 || ppp <= 0.0 {
+        return None;
+    }
+    let mut r = w32::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let ok = unsafe { w32::GetWindowRect(container_hwnd as *mut std::ffi::c_void, &mut r) };
+    if ok == 0 {
+        return None;
+    }
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w <= 0 || h <= 140 {
+        return None;
+    }
+    let strip_h = (96.0 * ppp).round() as i32;
+    Some((
+        r.left as f32 / ppp,
+        (r.bottom - strip_h) as f32 / ppp,
+        w as f32 / ppp,
+        96.0,
+    ))
+}
+#[cfg(not(windows))]
+fn player_strip_logical_rect(_container_hwnd: usize, _ppp: f32) -> Option<(f32, f32, f32, f32)> { None }
+
 fn fanart_url(poster: &str) -> String {
     if let Some(pos) = poster.find("/tthumb/") {
         let after = &poster[pos + "/tthumb/".len()..];
@@ -699,6 +736,7 @@ struct App {
     player_path: Option<String>,
     player_hwnd: usize,
     player_child: Option<std::process::Child>,
+    mpv: Option<mpv_embed::MpvPlayer>,
     player_paused: bool,
     player_fullscreen: bool,
     prev_f11: bool,
@@ -710,6 +748,7 @@ struct App {
     webview_drag_pos: Option<f64>,
     webview_tick: Option<std::time::Instant>,
     webview_last_push: Option<std::time::Instant>,
+    overlay_last_rect: Option<(i32, i32, u32, u32)>,
     show_episode_info: bool,
     autoplay_pending: bool,
     scroll_to_links: bool,
@@ -741,6 +780,194 @@ struct App {
     login_user: String,
     login_pass: String,
     remember_creds: bool,
+}
+
+/// Boton circular/icono del overlay del reproductor: interactua y dibuja.
+fn overlay_btn(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    salt: &str,
+    draw: impl FnOnce(&egui::Painter, egui::Rect),
+) -> bool {
+    let resp = ui
+        .interact(rect, ui.id().with(salt), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    if resp.hovered() {
+        p.circle_filled(
+            rect.center(),
+            (rect.height() * 0.48).min(rect.width() * 0.5),
+            egui::Color32::from_white_alpha(40),
+        );
+    }
+    draw(p, rect);
+    resp.clicked()
+}
+
+/// Icono de salto de 10 s: arco circular con flecha y "10" centrado.
+fn draw_skip_icon(p: &egui::Painter, r: egui::Rect, forward: bool, col: egui::Color32) {
+    let c = r.center();
+    let rad = r.height() * 0.30;
+    let stroke = egui::Stroke::new(1.8, col);
+    let a0: f32 = -0.5;
+    let a1: f32 = 4.25;
+    let n = 26;
+    let sx = if forward { 1.0_f32 } else { -1.0_f32 };
+    let mut pts: Vec<egui::Pos2> = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        let a = a0 + (a1 - a0) * t;
+        pts.push(egui::pos2(c.x + sx * rad * a.cos(), c.y + rad * a.sin()));
+    }
+    if pts.len() >= 3 {
+        let end = pts[pts.len() - 1];
+        let prev = pts[pts.len() - 3];
+        let mut dir = end - prev;
+        let len = dir.length().max(0.001);
+        dir /= len;
+        let nrm = egui::vec2(-dir.y, dir.x);
+        let s = r.height() * 0.16;
+        let tip = end + dir * s;
+        let b1 = end - dir * (s * 0.35) + nrm * s;
+        let b2 = end - dir * (s * 0.35) - nrm * s;
+        p.add(egui::Shape::line(pts, stroke));
+        p.add(egui::Shape::convex_polygon(
+            vec![tip, b1, b2],
+            col,
+            egui::Stroke::NONE,
+        ));
+    }
+    p.text(
+        c,
+        egui::Align2::CENTER_CENTER,
+        "10",
+        egui::FontId::proportional(r.height() * 0.40),
+        col,
+    );
+}
+
+/// Icono de altavoz con signo - o +.
+fn draw_volume_icon(p: &egui::Painter, r: egui::Rect, plus: bool, col: egui::Color32) {
+    let c = r.center();
+    let s = r.height() * 0.40;
+    let body = vec![
+        egui::pos2(c.x - s * 0.95, c.y - s * 0.32),
+        egui::pos2(c.x - s * 0.55, c.y - s * 0.32),
+        egui::pos2(c.x - s * 0.05, c.y - s * 0.80),
+        egui::pos2(c.x - s * 0.05, c.y + s * 0.80),
+        egui::pos2(c.x - s * 0.55, c.y + s * 0.32),
+        egui::pos2(c.x - s * 0.95, c.y + s * 0.32),
+    ];
+    p.add(egui::Shape::convex_polygon(body, col, egui::Stroke::NONE));
+    let stroke = egui::Stroke::new(2.0, col);
+    let x0 = c.x + s * 0.28;
+    let x1 = c.x + s * 0.95;
+    p.line_segment([egui::pos2(x0, c.y), egui::pos2(x1, c.y)], stroke);
+    if plus {
+        let xm = (x0 + x1) * 0.5;
+        p.line_segment(
+            [egui::pos2(xm, c.y - s * 0.33), egui::pos2(xm, c.y + s * 0.33)],
+            stroke,
+        );
+    }
+}
+
+/// Icono de pantalla completa (4 esquinas) o salir (esquinas hacia dentro).
+fn draw_fullscreen_icon(p: &egui::Painter, r: egui::Rect, exit: bool, col: egui::Color32) {
+    let c = r.center();
+    let s = r.height() * 0.34;
+    let l = r.height() * 0.20;
+    let stroke = egui::Stroke::new(2.0, col);
+    for (dx, dy) in [
+        (-1.0_f32, -1.0_f32),
+        (1.0, -1.0),
+        (1.0, 1.0),
+        (-1.0, 1.0),
+    ] {
+        let (px, py) = if exit {
+            (c.x + dx * (s - l), c.y + dy * (s - l))
+        } else {
+            (c.x + dx * s, c.y + dy * s)
+        };
+        let (ax, ay) = if exit { (px + dx * l, py) } else { (px - dx * l, py) };
+        let (bx, by) = if exit { (px, py + dy * l) } else { (px, py - dy * l) };
+        p.line_segment([egui::pos2(px, py), egui::pos2(ax, ay)], stroke);
+        p.line_segment([egui::pos2(px, py), egui::pos2(bx, by)], stroke);
+    }
+}
+
+/// Solo para --rendertest: replica la composicion visual del overlay usando
+/// los mismos helpers de iconos que mpv_surface_ui, sobre el video real.
+fn draw_overlay_preview(ui: &egui::Ui, rect: egui::Rect) {
+    let grad_h = 118.0_f32.min(rect.height() * 0.50);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(egui::pos2(rect.left(), rect.bottom() - grad_h), egui::Color32::from_black_alpha(0));
+    mesh.colored_vertex(egui::pos2(rect.right(), rect.bottom() - grad_h), egui::Color32::from_black_alpha(0));
+    mesh.colored_vertex(egui::pos2(rect.right(), rect.bottom()), egui::Color32::from_black_alpha(215));
+    mesh.colored_vertex(egui::pos2(rect.left(), rect.bottom()), egui::Color32::from_black_alpha(215));
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    {
+        let p = ui.painter();
+        p.add(egui::Shape::mesh(mesh));
+        p.text(
+            egui::pos2(rect.left() + 14.0, rect.top() + 10.0),
+            egui::Align2::LEFT_TOP,
+            "Reproduciendo en la app…",
+            egui::FontId::proportional(13.0),
+            egui::Color32::from_white_alpha(225),
+        );
+        let pad = 14.0_f32.min(rect.width() * 0.04);
+        let cy = rect.bottom() - 48.0;
+        let track = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + pad, cy - 2.0),
+            egui::pos2(rect.right() - pad, cy + 2.0),
+        );
+        p.rect_filled(track, 2.0, egui::Color32::from_white_alpha(70));
+        let fw = track.width() * 0.34;
+        p.rect_filled(
+            egui::Rect::from_min_size(track.min, egui::vec2(fw, track.height())),
+            2.0,
+            ACCENT,
+        );
+        p.circle_filled(egui::pos2(track.left() + fw, cy), 4.5, egui::Color32::WHITE);
+    }
+    let by = rect.bottom() - 20.0;
+    let bh = 34.0_f32;
+    let pad = 14.0_f32.min(rect.width() * 0.04);
+    let mut bx = rect.left() + pad;
+    let btn = |bx: f32| egui::Rect::from_center_size(egui::pos2(bx + bh * 0.5, by), egui::vec2(bh, bh));
+    let _ = overlay_btn(ui, btn(bx), "pv-pause", |p, r| {
+        p.circle_filled(r.center(), r.height() * 0.5, egui::Color32::WHITE);
+        let c = r.center();
+        let dark = egui::Color32::from_rgb(14, 14, 14);
+        let w = r.height() * 0.115;
+        let h = r.height() * 0.42;
+        let g = r.height() * 0.10;
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(c.x - g - w, c.y - h * 0.5), egui::vec2(w, h)), 1.5, dark);
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(c.x + g, c.y - h * 0.5), egui::vec2(w, h)), 1.5, dark);
+    });
+    bx += bh + 4.0;
+    let _ = overlay_btn(ui, btn(bx), "pv-b10", |p, r| draw_skip_icon(p, r, false, egui::Color32::WHITE));
+    bx += bh + 4.0;
+    let _ = overlay_btn(ui, btn(bx), "pv-f10", |p, r| draw_skip_icon(p, r, true, egui::Color32::WHITE));
+    bx += bh + 4.0;
+    let _ = overlay_btn(ui, btn(bx), "pv-vd", |p, r| draw_volume_icon(p, r, false, egui::Color32::WHITE));
+    bx += bh + 4.0;
+    let _ = overlay_btn(ui, btn(bx), "pv-vu", |p, r| draw_volume_icon(p, r, true, egui::Color32::WHITE));
+    bx += bh + 2.0;
+    {
+        let p = ui.painter();
+        p.text(
+            egui::pos2(bx + 4.0, by),
+            egui::Align2::LEFT_CENTER,
+            "0:17 / 51:48",
+            egui::FontId::proportional(13.5),
+            egui::Color32::from_white_alpha(240),
+        );
+    }
+    let r_fs = egui::Rect::from_center_size(egui::pos2(rect.right() - pad - bh * 0.5, by), egui::vec2(bh, bh));
+    let _ = overlay_btn(ui, r_fs, "pv-fs", |p, r| draw_fullscreen_icon(p, r, false, egui::Color32::WHITE));
 }
 
 impl App {
@@ -828,6 +1055,7 @@ impl App {
             player_path: find_player(),
             player_hwnd: 0,
             player_child: None,
+            mpv: None,
             player_paused: false,
             player_fullscreen: false,
             prev_f11: false,
@@ -839,6 +1067,7 @@ impl App {
             webview_drag_pos: None,
             webview_tick: None,
             webview_last_push: None,
+            overlay_last_rect: None,
             show_episode_info: false,
             autoplay_pending: false,
             scroll_to_links: false,
@@ -937,7 +1166,7 @@ impl App {
     }
 
     fn handle_overlay_cmd(&mut self, cmd: &str) {
-        if self.player_child.is_some() {
+        if self.mpv_active() {
             match cmd {
                 "pause" => {
                     let target = !self.player_paused;
@@ -989,8 +1218,19 @@ impl App {
         }
     }
 
+    fn mpv_active(&self) -> bool {
+        self.mpv.is_some() || self.player_child.is_some()
+    }
+
     fn set_fullscreen(&mut self, enter: bool) {
-        if self.player_child.is_some() {
+        if self.mpv.is_some() {
+            // libmpv pinta dentro de la ventana egui: la pantalla completa es
+            // la de la propia app (el layout fullscreen dibuja solo el video
+            // con los controles superpuestos dentro de sus limites).
+            self.player_fullscreen = enter;
+            self.webview_fullscreen = false;
+            self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enter));
+        } else if self.player_child.is_some() {
             // Pantalla completa REAL del reproductor: la pone mpv sobre su
             // propia ventana (no la ventana de la app con toda la UI).
             self.player_fullscreen = enter;
@@ -1009,6 +1249,228 @@ impl App {
             self.player_fullscreen = false;
             self.webview_fullscreen = false;
             self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
+    /// Superficie del reproductor libmpv: el video se pinta con el callback de
+    /// render OpenGL (FBO -> textura) DENTRO del rectangulo del reproductor y
+    /// encima se dibujan los controles egui (gradiente, barra de progreso,
+    /// pausa, -10 s, +10 s, volumen, tiempo, pantalla completa). Todo queda
+    /// dentro de los limites del video, tambien en pantalla completa.
+    fn mpv_surface_ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect, _ctx: &egui::Context) {
+        let Some(player) = &self.mpv else { return };
+        if rect.width() < 60.0 || rect.height() < 48.0 {
+            return;
+        }
+        let shared = player.shared();
+        let cb = egui::PaintCallback {
+            rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                mpv_embed::paint_mpv(&shared, info, painter.gl());
+            })),
+        };
+        ui.painter().add(cb);
+
+        // Gradiente transparente -> negro en la franja inferior del video.
+        let grad_h = 118.0_f32.min(rect.height() * 0.50);
+        let mut mesh = egui::Mesh::default();
+        let top_c = egui::Color32::from_black_alpha(0);
+        let bot_c = egui::Color32::from_black_alpha(215);
+        mesh.colored_vertex(egui::pos2(rect.left(), rect.bottom() - grad_h), top_c);
+        mesh.colored_vertex(egui::pos2(rect.right(), rect.bottom() - grad_h), top_c);
+        mesh.colored_vertex(egui::pos2(rect.right(), rect.bottom()), bot_c);
+        mesh.colored_vertex(egui::pos2(rect.left(), rect.bottom()), bot_c);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        {
+            let p = ui.painter();
+            p.add(egui::Shape::mesh(mesh));
+            // Etiqueta superior sobre el video
+            p.text(
+                egui::pos2(rect.left() + 15.0, rect.top() + 11.0),
+                egui::Align2::LEFT_TOP,
+                "Reproduciendo en la app…",
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_black_alpha(170),
+            );
+            p.text(
+                egui::pos2(rect.left() + 14.0, rect.top() + 10.0),
+                egui::Align2::LEFT_TOP,
+                "Reproduciendo en la app…",
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_white_alpha(235),
+            );
+        }
+
+        // --- Barra de progreso fina, ancho completo, con arrastre ---
+        let pad = 14.0_f32.min(rect.width() * 0.04);
+        let bar_hit = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + pad, rect.bottom() - 58.0),
+            egui::pos2(rect.right() - pad, rect.bottom() - 38.0),
+        );
+        let dur = self.mpv_duration.max(0.0);
+        let bar_resp = ui
+            .interact(
+                bar_hit,
+                ui.id().with("mpv-seekbar"),
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let mut dragged_to: Option<f64> = None;
+        if (bar_resp.dragged() || bar_resp.clicked()) && dur > 0.05 {
+            if let Some(pos) = bar_resp.interact_pointer_pos() {
+                let f = ((pos.x - bar_hit.left()) / bar_hit.width().max(1.0)).clamp(0.0, 1.0) as f64;
+                dragged_to = Some((f * dur).clamp(0.0, dur));
+            }
+        }
+        if let Some(t) = dragged_to {
+            if bar_resp.drag_stopped() || bar_resp.clicked() {
+                self.mpv_cmd(format!("{{\"command\":[\"seek\",{:.3},\"absolute\"]}}", t));
+                self.mpv_time_pos = t;
+                self.mpv_drag_pos = None;
+                log_dbg(&format!("seek bar -> {:.1}s", t));
+            } else {
+                self.mpv_drag_pos = Some(t);
+            }
+        }
+        let show_cur = self.mpv_drag_pos.unwrap_or(self.mpv_time_pos).max(0.0);
+        let frac = if dur > 0.05 {
+            (show_cur / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        {
+            let p = ui.painter();
+            let cy = bar_hit.center().y;
+            let track = egui::Rect::from_min_max(
+                egui::pos2(bar_hit.left(), cy - 2.0),
+                egui::pos2(bar_hit.right(), cy + 2.0),
+            );
+            p.rect_filled(track, 2.0, egui::Color32::from_white_alpha(70));
+            let fw = track.width() * frac;
+            if fw > 0.5 {
+                p.rect_filled(
+                    egui::Rect::from_min_size(track.min, egui::vec2(fw, track.height())),
+                    2.0,
+                    ACCENT,
+                );
+            }
+            let active_bar = bar_resp.hovered() || bar_resp.dragged();
+            let hx = (track.left() + fw).min(track.right());
+            p.circle_filled(
+                egui::pos2(hx, cy),
+                if active_bar { 6.5 } else { 4.5 },
+                egui::Color32::WHITE,
+            );
+        }
+
+        // --- Fila de botones: pausa | -10 | +10 | vol- | vol+ | tiempo ... fullscreen ---
+        let by = rect.bottom() - 20.0;
+        let bh = 34.0_f32;
+        let mut bx = rect.left() + pad;
+        let btn = |bx: f32| egui::Rect::from_center_size(egui::pos2(bx + bh * 0.5, by), egui::vec2(bh, bh));
+
+        let paused = self.player_paused;
+        let r_pause = btn(bx);
+        if overlay_btn(ui, r_pause, "mpv-pause", |p, r| {
+            p.circle_filled(r.center(), r.height() * 0.5, egui::Color32::WHITE);
+            let c = r.center();
+            let dark = egui::Color32::from_rgb(14, 14, 14);
+            if paused {
+                let s = r.height() * 0.40;
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(c.x - s * 0.34, c.y - s * 0.52),
+                        egui::pos2(c.x + s * 0.56, c.y),
+                        egui::pos2(c.x - s * 0.34, c.y + s * 0.52),
+                    ],
+                    dark,
+                    egui::Stroke::NONE,
+                ));
+            } else {
+                let w = r.height() * 0.115;
+                let h = r.height() * 0.42;
+                let g = r.height() * 0.10;
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(c.x - g - w, c.y - h * 0.5), egui::vec2(w, h)),
+                    1.5,
+                    dark,
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(c.x + g, c.y - h * 0.5), egui::vec2(w, h)),
+                    1.5,
+                    dark,
+                );
+            }
+        }) {
+            let target = !paused;
+            self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"pause\",{}]}}", target));
+            self.player_paused = target;
+        }
+        bx += bh + 4.0;
+
+        let r_back = btn(bx);
+        if overlay_btn(ui, r_back, "mpv-back10", |p, r| {
+            draw_skip_icon(p, r, false, egui::Color32::WHITE)
+        }) {
+            self.mpv_cmd("{\"command\":[\"seek\",-10,\"relative\"]}".to_string());
+        }
+        bx += bh + 4.0;
+
+        let r_fwd = btn(bx);
+        if overlay_btn(ui, r_fwd, "mpv-fwd10", |p, r| {
+            draw_skip_icon(p, r, true, egui::Color32::WHITE)
+        }) {
+            self.mpv_cmd("{\"command\":[\"seek\",10,\"relative\"]}".to_string());
+        }
+        bx += bh + 4.0;
+
+        let r_vold = btn(bx);
+        if overlay_btn(ui, r_vold, "mpv-voldown", |p, r| {
+            draw_volume_icon(p, r, false, egui::Color32::WHITE)
+        }) {
+            let v = (self.mpv_volume - 10.0).clamp(0.0, 130.0);
+            self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v));
+            self.mpv_volume = v;
+        }
+        bx += bh + 4.0;
+
+        let r_volu = btn(bx);
+        if overlay_btn(ui, r_volu, "mpv-volup", |p, r| {
+            draw_volume_icon(p, r, true, egui::Color32::WHITE)
+        }) {
+            let v = (self.mpv_volume + 10.0).clamp(0.0, 130.0);
+            self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v));
+            self.mpv_volume = v;
+        }
+        bx += bh + 2.0;
+
+        let time_txt = if dur > 0.05 {
+            format!("{} / {}", fmt_time(show_cur), fmt_time(dur))
+        } else {
+            format!("{} / --:--", fmt_time(show_cur))
+        };
+        {
+            let p = ui.painter();
+            p.text(
+                egui::pos2(bx + 4.0, by),
+                egui::Align2::LEFT_CENTER,
+                time_txt,
+                egui::FontId::proportional(13.5),
+                egui::Color32::from_white_alpha(240),
+            );
+        }
+
+        let r_fs = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - pad - bh * 0.5, by),
+            egui::vec2(bh, bh),
+        );
+        let is_fs = self.player_fullscreen;
+        if overlay_btn(ui, r_fs, "mpv-fullscreen", |p, r| {
+            draw_fullscreen_icon(p, r, is_fs, egui::Color32::WHITE)
+        }) {
+            let enter = !is_fs;
+            self.set_fullscreen(enter);
         }
     }
 
@@ -1122,7 +1584,7 @@ impl App {
         // F11/ESC por estado de tecla (GetAsyncKeyState): funciona aunque el
         // foco este en la ventana hija de mpv o en el WebView2, donde egui
         // no recibe la tecla. Guarda anti-doble-disparo con el handler de egui.
-        if self.player_child.is_some() || self.webview.is_some() {
+        if self.mpv_active() || self.webview.is_some() {
             let f11_now = key_down(0x7A); // VK_F11
             let esc_now = key_down(0x1B); // VK_ESCAPE
             let f11_edge = f11_now && !self.prev_f11;
@@ -1191,7 +1653,7 @@ impl App {
                 log_dbg(&format!("powvideo directo capturado -> mpv url={:.140}", cap.url));
                 self.stop_player();
                 self.pending_direct_headers = Some((cap.referer, cap.ua, cap.cookie));
-                self.start_embedded(&cap.url);
+                self.pending_embed = Some(cap.url);
                 self.status_msg = "Reproduciendo en la app (controles propios)…".to_string();
             }
         }
@@ -1201,6 +1663,16 @@ impl App {
                 mpv_events.push(ev);
             }
         }
+        if let Some(player) = &self.mpv {
+            let mut logs: Vec<String> = Vec::new();
+            mpv_events.extend(player.poll_events(&mut logs));
+            for l in logs {
+                if l.contains("[error]") || l.contains("[fatal]") || l.starts_with("end-file") {
+                    log_dbg(&format!("mpv: {}", &l[..l.len().min(220)]));
+                }
+            }
+        }
+        let mut playback_ended: Option<f64> = None;
         for (kind, val) in mpv_events {
             match kind.as_str() {
                 "time" => self.mpv_time_pos = val,
@@ -1214,7 +1686,16 @@ impl App {
                         self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                     }
                 }
+                "end" => playback_ended = Some(val),
                 _ => {}
+            }
+        }
+        if let Some(reason) = playback_ended {
+            self.stop_player();
+            if reason == 4.0 {
+                self.status_msg = "Error al reproducir el vídeo".to_string();
+            } else {
+                self.status_msg = "Reproducción finalizada".to_string();
             }
         }
         while let Ok(resp) = self.rx.try_recv() {
@@ -1524,6 +2005,10 @@ impl App {
     }
     fn mpv_cmd(&self, json: String) {
         log_dbg(&format!("mpv_cmd {}", &json[..json.len().min(90)]));
+        if let Some(player) = &self.mpv {
+            player.exec_json(&json);
+            return;
+        }
         if self.player_fullscreen {
             // Pantalla completa real de mpv: IPC directo (sin teclas a la
             // ventana hija, que ya no esta dentro de nuestro contenedor).
@@ -1611,10 +2096,14 @@ impl App {
     }
 
     fn player_active(&self) -> bool {
-        self.player_child.is_some()
+        self.mpv.is_some() || self.player_child.is_some()
     }
 
     fn stop_player(&mut self) {
+        if let Some(player) = self.mpv.take() {
+            player.release_gl();
+            drop(player);
+        }
         if self.webview_fullscreen {
             self.webview_fullscreen = false;
             self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -1661,6 +2150,41 @@ impl App {
 
     fn start_embedded(&mut self, url: &str) {
         self.pending_embed = None;
+        // 1) Camino principal: libmpv con la API de render OpenGL dentro de
+        // egui (el video es una textura de nuestra ventana y los controles se
+        // pintan encima con egui). Si libmpv no esta disponible, se cae al
+        // mpv.exe externo con --wid de siempre.
+        let headers = self.pending_direct_headers.take().unwrap_or_default();
+        let (referer, ua, cookie) = headers;
+        let opts = mpv_embed::MpvOptions {
+            referer: referer.clone(),
+            user_agent: ua.clone(),
+            cookie: cookie.clone(),
+        };
+        match mpv_embed::MpvPlayer::new(self.egui_ctx.clone(), opts, url) {
+            Ok(player) => {
+                log_dbg(&format!(
+                    "start_embedded: libmpv OK (render OpenGL) url={}",
+                    &url[..url.len().min(110)]
+                ));
+                self.mpv = Some(player);
+                self.player_child = None;
+                self.player_hwnd = 0;
+                self.player_paused = false;
+                self.mpv_time_pos = 0.0;
+                self.mpv_duration = 0.0;
+                self.mpv_drag_pos = None;
+                self.status_msg = "Reproduciendo en la app…".to_string();
+                return;
+            }
+            Err(e) => {
+                log_dbg(&format!(
+                    "start_embedded: libmpv no disponible ({}); fallback mpv.exe externo",
+                    e
+                ));
+                self.pending_direct_headers = Some((referer, ua, cookie));
+            }
+        }
         #[cfg(windows)]
         {
             use std::ffi::c_void;
@@ -1929,6 +2453,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // El contexto GL sigue activo aqui: liberar libmpv/FBO con seguridad.
+        self.stop_player();
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll();
         self.screen_rect = ctx.screen_rect();
@@ -1951,7 +2480,7 @@ impl eframe::App for App {
                 if now_ms - self.last_fs_toggle_ms > 800 {
                     self.last_fs_toggle_ms = now_ms;
                     let any_fs = self.player_fullscreen || self.webview_fullscreen;
-                    let enter = f11 && !any_fs && (self.player_child.is_some() || self.webview.is_some());
+                    let enter = f11 && !any_fs && (self.mpv_active() || self.webview.is_some());
                     self.set_fullscreen(enter);
                     if f11 || any_fs {
                         log_dbg(&format!("fullscreen por teclado -> enter={}", enter));
@@ -1961,11 +2490,11 @@ impl eframe::App for App {
         }
         // Teclado del reproductor (sobre nuestros botones): ESPACIO pausa,
         // ←/→ ∓10 s, ↑/↓ volumen. Si hay un campo de texto con foco, no interferir.
-        if self.player_child.is_some() || self.webview.is_some() {
+        if self.mpv_active() || self.webview.is_some() {
             let typing = ctx.memory(|m| m.focused().is_some());
             if !typing {
                 if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-                    if self.player_child.is_some() {
+                    if self.mpv_active() {
                         let target = !self.player_paused;
                         self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"pause\",{}]}}", target));
                         self.player_paused = target;
@@ -1977,7 +2506,7 @@ impl eframe::App for App {
                     }
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                    if self.player_child.is_some() {
+                    if self.mpv_active() {
                         self.mpv_cmd("{\"command\":[\"seek\",10,\"relative\"]}".to_string());
                     } else if self.webview.is_some() {
                         let w = find_webview_widget(self.top_hwnd);
@@ -1988,7 +2517,7 @@ impl eframe::App for App {
                     }
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                    if self.player_child.is_some() {
+                    if self.mpv_active() {
                         self.mpv_cmd("{\"command\":[\"seek\",-10,\"relative\"]}".to_string());
                     } else if self.webview.is_some() {
                         let w = find_webview_widget(self.top_hwnd);
@@ -1999,7 +2528,7 @@ impl eframe::App for App {
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) || ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                     let up = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
-                    if self.player_child.is_some() {
+                    if self.mpv_active() {
                         let v = if up { (self.mpv_volume + 10.0).clamp(0.0, 130.0) } else { (self.mpv_volume - 10.0).clamp(0.0, 130.0) };
                         self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v));
                         self.mpv_volume = v;
@@ -2026,9 +2555,37 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
+        // Pantalla completa con libmpv: el video y sus controles ocupan TODO el
+        // monitor, sin cabecera encima ni franja inferior reservada (el aspecto
+        // 16:9 lo ajusta libmpv dentro del rectangulo). Antes se reservaban
+        // 140 px para la botonera antigua y el video quedaba con un borde
+        // inferior enorme y barras laterales.
+        if self.player_fullscreen && self.mpv.is_some() {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::default()
+                        .fill(egui::Color32::BLACK)
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show(ctx, |ui| {
+                    let full = ui.available_rect_before_wrap();
+                    ui.painter().rect_filled(full, 0.0, egui::Color32::BLACK);
+                    // Rect 16:9 centrado: en un monitor 16:9 coincide con toda
+                    // la pantalla; en otros aspectos deja margenes iguales
+                    // arriba/abajo (o lados) y los controles quedan dentro del video.
+                    let (w, h) = contain_16_9(full.width(), full.height());
+                    let prect = egui::Rect::from_center_size(full.center(), egui::vec2(w, h));
+                    self.player_rect = Some(prect);
+                    self.mpv_surface_ui(ui, prect, ctx);
+                });
+            self.sync_player_window();
+            self.sync_webview_bounds();
+            return;
+        }
+
         // Pantalla completa real del reproductor: solo video + controles
         // (sin cabecera ni ficha alrededor).
-        if (self.player_fullscreen && self.player_child.is_some()) || (self.webview_fullscreen && self.webview.is_some()) {
+        if (self.player_fullscreen && self.mpv_active()) || (self.webview_fullscreen && self.webview.is_some()) {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let avail = ui.available_rect_before_wrap();
                 ui.horizontal(|ui| {
@@ -2043,11 +2600,48 @@ impl eframe::App for App {
                 let vh = (avail.height() - 140.0).max(120.0);
                 let (prect, _resp) = ui.allocate_exact_size(egui::vec2(avail.width(), vh), egui::Sense::hover());
                 self.player_rect = Some(prect);
+                if self.mpv.is_some() {
+                    self.mpv_surface_ui(ui, prect, ctx);
+                }
                 self.sync_player_window();
                 self.sync_webview_bounds();
                 self.player_controls_ui(ui, ctx);
             });
             return;
+        }
+
+        // BETA: overlay de controles sobre la franja inferior del video (mpv).
+        #[cfg(windows)]
+        if self.player_child.is_some() && !self.player_fullscreen {
+            if let Some((sx, sy, sw, sh)) = player_strip_logical_rect(self.player_hwnd, self.top_ppp) {
+                let vp_id = egui::ViewportId::from_hash_of("overlay-controls-beta");
+                let builder = egui::ViewportBuilder::default()
+                    .with_title("overlay")
+                    .with_decorations(false)
+                    .with_resizable(false)
+                    .with_window_level(egui::WindowLevel::AlwaysOnTop)
+                    .with_position(egui::pos2(sx, sy))
+                    .with_inner_size(egui::vec2(sw, sh));
+                let key = (sx.round() as i32, sy.round() as i32, sw.round() as u32, sh.round() as u32);
+                if self.overlay_last_rect != Some(key) {
+                    self.overlay_last_rect = Some(key);
+                    log_dbg(&format!("beta overlay strip x={} y={} w={} h={}", key.0, key.1, key.2, key.3));
+                }
+                ctx.show_viewport_immediate(vp_id, builder, |octx, _class| {
+                    octx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(sx, sy)));
+                    octx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(sw, sh)));
+                    let mut visuals = egui::Visuals::dark();
+                    visuals.panel_fill = egui::Color32::from_rgb(10, 10, 10);
+                    visuals.window_fill = egui::Color32::from_rgb(10, 10, 10);
+                    visuals.extreme_bg_color = egui::Color32::from_rgb(10, 10, 10);
+                    octx.set_visuals(visuals);
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::default().fill(egui::Color32::from_rgb(10, 10, 10)).inner_margin(egui::Margin::ZERO))
+                        .show(octx, |ui| {
+                            self.player_controls_ui(ui, octx);
+                        });
+                });
+            }
         }
 
         egui::TopBottomPanel::top("header")
@@ -2419,9 +3013,12 @@ impl App {
                 if leftover > 2.0 {
                     ui.add_space(leftover / 2.0);
                 }
-                let vh = if self.player_child.is_some() { (height - 64.0).max(120.0) } else { height };
+                let vh = height;
                 let (prect, _presp) = ui.allocate_exact_size(egui::vec2(width, vh), egui::Sense::hover());
                 self.player_rect = Some(prect);
+                if self.mpv.is_some() {
+                    self.mpv_surface_ui(ui, prect, ctx);
+                }
                 if self.player_scroll_pending {
                     self.player_scroll_pending = false;
                     ui.scroll_to_rect(prect, Some(egui::Align::Center));
@@ -2429,13 +3026,8 @@ impl App {
                 self.sync_player_window();
                 self.sync_webview_bounds();
             });
-            // Controles integrados en la franja inferior de la caja del
-            // reproductor (mpv: egui no puede pintar sobre su ventana nativa,
-            // por eso la franja va dentro del borde del reproductor, pegada
-            // al video; WebView: overlay HTML dentro del video).
-            if self.player_child.is_some() {
-                self.player_controls_ui(ui, ctx);
-            }
+            // BETA: en ventana normal los controles mpv van en la ventana
+            // overlay sobre el video (ver update); aqui no se dibuja franja.
             if kind == "episode" && self.show_episode_info {
                 ui.add_space(10.0);
                 if !poster.is_empty() {
@@ -3068,9 +3660,182 @@ fn selftest() -> i32 {
     code
 }
 
+// Prueba automatica del pipeline libmpv + render OpenGL dentro de egui:
+// crea una ventana oculta, reproduce una URL 12 s y comprueba que se pintan
+// frames y avanzan time-pos/duration. Uso: --rendertest [url]
+struct RenderTestApp {
+    url: String,
+    player: Option<mpv_embed::MpvPlayer>,
+    frames: Arc<std::sync::atomic::AtomicUsize>,
+    start: std::time::Instant,
+    time: f64,
+    dur: f64,
+    log_path: String,
+    shot_path: String,
+    shot_requested: bool,
+    shot_saved: bool,
+    finished: bool,
+}
+
+impl eframe::App for RenderTestApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let shot = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = shot {
+            if !self.shot_saved {
+                self.shot_saved = true;
+                let [w, h] = image.size;
+                let raw = image.as_raw();
+                let saved = image::save_buffer(
+                    &self.shot_path,
+                    raw,
+                    w as u32,
+                    h as u32,
+                    image::ExtendedColorType::Rgba8,
+                );
+                log_dbg(&format!(
+                    "rendertest screenshot {}x{} -> {:?}",
+                    w, h, saved
+                ));
+            }
+        }
+        if self.player.is_none() {
+            let opts = mpv_embed::MpvOptions {
+                referer: String::new(),
+                user_agent: String::new(),
+                cookie: String::new(),
+            };
+            match mpv_embed::MpvPlayer::new(ctx.clone(), opts, &self.url) {
+                Ok(p) => {
+                    log_dbg("rendertest: MpvPlayer creado");
+                    self.player = Some(p);
+                }
+                Err(e) => {
+                    log_dbg(&format!("rendertest FAIL crear: {}", e));
+                    println!("RENDERTEST FAIL crear: {}", e);
+                    std::process::exit(2);
+                }
+            }
+        }
+        if let Some(p) = &self.player {
+            let mut logs = Vec::new();
+            let evs = p.poll_events(&mut logs);
+            if !logs.is_empty() {
+                let dbg_path = std::path::Path::new(&self.log_path).with_file_name("mpv-rendertest.log");
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&dbg_path) {
+                    use std::io::Write as _;
+                    for l in &logs {
+                        let _ = writeln!(f, "{}", l);
+                    }
+                }
+            }
+            for l in logs {
+                if l.contains("[error]") || l.contains("[fatal]") {
+                    log_dbg(&format!("rendertest mpv: {}", &l[..l.len().min(200)]));
+                }
+            }
+            for (k, v) in evs {
+                match k.as_str() {
+                    "time" => self.time = v,
+                    "duration" => self.dur = v,
+                    _ => {}
+                }
+            }
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(egui::Color32::BLACK))
+            .show(ctx, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                if let Some(p) = &self.player {
+                    let shared = p.shared();
+                    let frames = self.frames.clone();
+                    let cb = egui::PaintCallback {
+                        rect,
+                        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                            mpv_embed::paint_mpv(&shared, info, painter.gl());
+                            frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        })),
+                    };
+                    ui.painter().add(cb);
+                    draw_overlay_preview(ui, rect);
+                }
+                ui.allocate_rect(rect, egui::Sense::hover());
+            });
+        ctx.request_repaint_after(Duration::from_millis(16));
+        if !self.shot_requested && self.start.elapsed() >= Duration::from_secs(7) {
+            self.shot_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        if !self.finished && self.start.elapsed() >= Duration::from_secs(12) {
+            self.finished = true;
+            let frames = self.frames.load(std::sync::atomic::Ordering::Relaxed);
+            let msg = format!(
+                "RENDERTEST frames={} time={:.2} dur={:.2}",
+                frames, self.time, self.dur
+            );
+            log_dbg(&msg);
+            println!("{}", msg);
+            let _ = std::fs::write(&self.log_path, &msg);
+            let ok = frames > 0 && self.time > 0.5;
+            std::process::exit(if ok { 0 } else { 3 });
+        }
+    }
+}
+
+fn rendertest(url: &str) -> ! {
+    let log_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("rendertest.log").to_string_lossy().to_string()))
+        .unwrap_or_else(|| "rendertest.log".to_string());
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([480.0, 270.0])
+            .with_title("RenderTest")
+            .with_visible(false),
+        ..Default::default()
+    };
+    let shot_path = std::path::Path::new(&log_path)
+        .with_file_name("rendertest.png")
+        .to_string_lossy()
+        .to_string();
+    let url = url.to_string();
+    let _ = eframe::run_native(
+        "RenderTest",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(RenderTestApp {
+                url,
+                player: None,
+                frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                start: std::time::Instant::now(),
+                time: 0.0,
+                dur: 0.0,
+                log_path,
+                shot_path,
+                shot_requested: false,
+                shot_saved: false,
+                finished: false,
+            }))
+        }),
+    );
+    std::process::exit(4);
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--selftest") {
         std::process::exit(selftest());
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--rendertest") {
+        let url = args
+            .get(pos + 1)
+            .cloned()
+            .unwrap_or_else(|| "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8".to_string());
+        rendertest(&url);
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 850.0]).with_min_inner_size([900.0, 600.0]).with_title("Nueva Web"),
