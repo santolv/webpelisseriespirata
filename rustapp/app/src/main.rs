@@ -162,6 +162,10 @@ mod w32 {
         pub fn PostMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> i32;
         pub fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
         pub fn EnumChildWindows(parent: HWND, lpfn: unsafe extern "system" fn(HWND, isize) -> i32, lparam: isize) -> i32;
+        pub fn GetAsyncKeyState(vkey: i32) -> i16;
+        pub fn GetForegroundWindow() -> HWND;
+        pub fn IsChild(parent: HWND, child: HWND) -> i32;
+        pub fn GetClassNameW(hwnd: HWND, buffer: *mut u16, max_count: i32) -> i32;
     }
     pub const WS_CHILD: u32 = 0x4000_0000;
     pub const WS_VISIBLE: u32 = 0x1000_0000;
@@ -424,6 +428,53 @@ fn send_key_to_player(hwnd: usize, vk: u16) {
 #[cfg(not(windows))]
 fn send_key_to_player(_hwnd: usize, _vk: u16) {}
 
+#[cfg(windows)]
+fn key_down(vk: i32) -> bool {
+    unsafe { w32::GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
+}
+#[cfg(not(windows))]
+fn key_down(_vk: i32) -> bool { false }
+
+#[cfg(windows)]
+fn foreground_is_ours(top_hwnd: usize) -> bool {
+    if top_hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        let fg = w32::GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        fg as usize == top_hwnd || w32::IsChild(top_hwnd as *mut std::ffi::c_void, fg) != 0
+    }
+}
+#[cfg(not(windows))]
+fn foreground_is_ours(_top_hwnd: usize) -> bool { false }
+
+/// Ventana del WebView2 (Chrome_WidgetWin_1) dentro de nuestra ventana top:
+/// destino de las teclas de transporte en la fase WebView (PowVideo).
+#[cfg(windows)]
+fn find_webview_widget(top_hwnd: usize) -> usize {
+    static FOUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    unsafe extern "system" fn cb(hwnd: w32::HWND, _lparam: isize) -> i32 {
+        if FOUND.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            let mut buf = [0u16; 64];
+            let n = w32::GetClassNameW(hwnd, buf.as_mut_ptr(), 64);
+            if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "Chrome_WidgetWin_1" {
+                FOUND.store(hwnd as usize, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        0
+    }
+    FOUND.store(0, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        w32::EnumChildWindows(top_hwnd as *mut std::ffi::c_void, cb, 0);
+    }
+    FOUND.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(not(windows))]
+fn find_webview_widget(_top_hwnd: usize) -> usize { 0 }
+
 fn fanart_url(poster: &str) -> String {
     if let Some(pos) = poster.find("/tthumb/") {
         let after = &poster[pos + "/tthumb/".len()..];
@@ -557,6 +608,10 @@ struct App {
     player_child: Option<std::process::Child>,
     player_paused: bool,
     player_fullscreen: bool,
+    prev_f11: bool,
+    prev_esc: bool,
+    last_fs_toggle_ms: i64,
+    webview_paused: bool,
     player_scroll_pending: bool,
     player_cmd_tx: Option<mpsc::Sender<String>>,
     player_evt_rx: Option<mpsc::Receiver<(String, f64)>>,
@@ -672,6 +727,10 @@ impl App {
             player_child: None,
             player_paused: false,
             player_fullscreen: false,
+            prev_f11: false,
+            prev_esc: false,
+            last_fs_toggle_ms: 0,
+            webview_paused: false,
             player_scroll_pending: false,
             player_cmd_tx: None,
             player_evt_rx: None,
@@ -744,6 +803,29 @@ impl App {
     }
 
     fn poll(&mut self) {
+        // F11/ESC por estado de tecla (GetAsyncKeyState): funciona aunque el
+        // foco este en la ventana hija de mpv o en el WebView2, donde egui
+        // no recibe la tecla. Guarda anti-doble-disparo con el handler de egui.
+        if self.player_child.is_some() || self.webview.is_some() {
+            let f11_now = key_down(0x7A); // VK_F11
+            let esc_now = key_down(0x1B); // VK_ESCAPE
+            let f11_edge = f11_now && !self.prev_f11;
+            let esc_edge = esc_now && !self.prev_esc;
+            self.prev_f11 = f11_now;
+            self.prev_esc = esc_now;
+            if (f11_edge || esc_edge) && foreground_is_ours(self.top_hwnd) {
+                let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+                if now_ms - self.last_fs_toggle_ms > 800 {
+                    self.last_fs_toggle_ms = now_ms;
+                    let any_fs = self.player_fullscreen || self.webview_fullscreen;
+                    let enter = f11_edge && !any_fs;
+                    self.player_fullscreen = enter && self.player_child.is_some();
+                    self.webview_fullscreen = enter && !self.player_fullscreen && self.webview.is_some();
+                    self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enter && (self.player_fullscreen || self.webview_fullscreen)));
+                    log_dbg(&format!("fullscreen por teclado (poll) -> enter={}", enter));
+                }
+            }
+        }
         let mpv_exited = match &mut self.player_child {
             Some(child) => matches!(child.try_wait(), Ok(Some(_))),
             None => false,
@@ -1178,6 +1260,7 @@ impl App {
         self.mpv_drag_pos = None;
         self.webview_capture = None;
         self.pending_direct_headers = None;
+        self.webview_paused = false;
         if let Some(mut child) = self.player_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1255,6 +1338,10 @@ impl App {
                 .arg("--osc=yes")
                 .arg("--input-vo-keyboard=yes")
                 .arg(format!("--input-ipc-server={}", pipe_path));
+            // F11/ESC los gestiona la app (poll por GetAsyncKeyState): que mpv no los consuma.
+            let conf_path = std::env::temp_dir().join("nueva-web-mpv-input.conf");
+            let _ = std::fs::write(&conf_path, "F11 ignore\nEscape ignore\n");
+            cmd.arg(format!("--input-conf={}", conf_path.display()));
             if let Some((referer, ua, cookie)) = self.pending_direct_headers.take() {
                 if !referer.is_empty() {
                     cmd.arg(format!("--referrer={}", referer));
@@ -1471,18 +1558,23 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
         }
-        // F11 siempre: entrar/salir de pantalla completa. ESC siempre sale.
+        // F11 siempre (via egui si la ventana tiene el foco; si no, poll()
+        // por GetAsyncKeyState). ESC siempre sale. Guarda anti-doble-disparo.
         {
             let f11 = ctx.input(|i| i.key_pressed(egui::Key::F11));
             let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             if f11 || esc {
-                let any_fs = self.player_fullscreen || self.webview_fullscreen;
-                let enter = f11 && !any_fs && (self.player_child.is_some() || self.webview.is_some());
-                self.player_fullscreen = enter && self.player_child.is_some();
-                self.webview_fullscreen = enter && !self.player_fullscreen && self.webview.is_some();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enter && (self.player_fullscreen || self.webview_fullscreen)));
-                if f11 || any_fs {
-                    log_dbg(&format!("fullscreen por teclado -> enter={}", enter));
+                let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+                if now_ms - self.last_fs_toggle_ms > 800 {
+                    self.last_fs_toggle_ms = now_ms;
+                    let any_fs = self.player_fullscreen || self.webview_fullscreen;
+                    let enter = f11 && !any_fs && (self.player_child.is_some() || self.webview.is_some());
+                    self.player_fullscreen = enter && self.player_child.is_some();
+                    self.webview_fullscreen = enter && !self.player_fullscreen && self.webview.is_some();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enter && (self.player_fullscreen || self.webview_fullscreen)));
+                    if f11 || any_fs {
+                        log_dbg(&format!("fullscreen por teclado -> enter={}", enter));
+                    }
                 }
             }
         }
@@ -1616,12 +1708,27 @@ impl eframe::App for App {
                             }
                         }
                         if self.webview.is_some() {
+                            let wv_hwnd = find_webview_widget(self.top_hwnd);
+                            let wpause_label = if self.webview_paused { "Reanudar" } else { "Pausar" };
+                            if ui.add(pill_btn(wpause_label)).clicked() {
+                                self.webview_paused = !self.webview_paused;
+                                if wv_hwnd != 0 { send_key_to_player(wv_hwnd, 0x20); }
+                                log_dbg(&format!("webview tecla PAUSAR widget={}", wv_hwnd));
+                            }
+                            if ui.add(pill_btn("-10 s")).clicked() {
+                                if wv_hwnd != 0 { send_key_to_player(wv_hwnd, 0x25); send_key_to_player(wv_hwnd, 0x25); }
+                                log_dbg(&format!("webview tecla -10 widget={}", wv_hwnd));
+                            }
+                            if ui.add(pill_btn("+10 s")).clicked() {
+                                if wv_hwnd != 0 { send_key_to_player(wv_hwnd, 0x27); send_key_to_player(wv_hwnd, 0x27); }
+                                log_dbg(&format!("webview tecla +10 widget={}", wv_hwnd));
+                            }
                             let fs_label = if self.webview_fullscreen { "Salir de pantalla completa" } else { "Pantalla completa" };
                             if ui.add(pill_btn(fs_label)).clicked() {
                                 self.webview_fullscreen = !self.webview_fullscreen;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.webview_fullscreen));
                             }
-                            ui.label(egui::RichText::new("Tras el captcha, el directo pasa a mpv con nuestros controles (F11 = pantalla completa)").color(MUTED).small());
+                            ui.label(egui::RichText::new("F11 = pantalla completa · Tras el captcha, el directo pasa a mpv con estos controles").color(MUTED).small());
                         }
                     });
                 });
@@ -1871,7 +1978,7 @@ impl App {
         // recortar, centrado horizontalmente y en 16:9.
         if self.player_active() || self.pending_embed.is_some() || self.pending_webview.is_some() || self.webview.is_some() {
             let avail_w = ui.available_width();
-            let avail_h = (self.screen_rect.height() - 170.0).max(180.0);
+            let avail_h = (ui.available_height() - 8.0).max(180.0);
             let (width, height) = contain_16_9(avail_w, avail_h);
             ui.horizontal(|ui| {
                 let leftover = (avail_w - width).max(0.0);
