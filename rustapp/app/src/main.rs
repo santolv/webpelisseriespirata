@@ -220,7 +220,9 @@ fn register_powvideo_capture(wv: &wry::WebView, cap: &std::sync::Arc<std::sync::
     use wry::WebViewExtWindows;
     let webview = wv.webview();
     for pat in ["https://*/*.m3u8*", "http://*/*.m3u8*", "https://*/*.mp4*", "http://*/*.mp4*"] {
-        let _ = unsafe { webview.AddWebResourceRequestedFilter(&HSTRING::from(pat), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL) };
+        if let Err(e) = unsafe { webview.AddWebResourceRequestedFilter(&HSTRING::from(pat), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL) } {
+            log_dbg(&format!("powvideo filtro {} fallo: {:?}", pat, e));
+        }
     }
     let cap2 = cap.clone();
     let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| unsafe {
@@ -232,6 +234,14 @@ fn register_powvideo_capture(wv: &wry::WebView, cap: &std::sync::Arc<std::sync::
         let path = uri.split('?').next().unwrap_or("").split('#').next().unwrap_or("");
         let lp = path.to_lowercase();
         if !(lp.ends_with(".m3u8") || lp.ends_with(".mp4")) {
+            let low_uri = uri.to_lowercase();
+            if low_uri.contains(".m3u8") || lp.contains("/hls/") {
+                static DIAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let n = DIAG.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n < 15 {
+                    log_dbg(&format!("powvideo red no capturada (revisar patron): {:.180}", uri));
+                }
+            }
             return Ok(());
         }
         let (mut referer, mut ua, mut cookie) = (String::new(), String::new(), String::new());
@@ -263,8 +273,10 @@ fn register_powvideo_capture(wv: &wry::WebView, cap: &std::sync::Arc<std::sync::
         Ok(())
     }));
     let mut token: i64 = 0;
-    let _ = unsafe { webview.add_WebResourceRequested(&handler, &mut token) };
-    log_dbg("powvideo: interceptor de red WebView2 registrado");
+    match unsafe { webview.add_WebResourceRequested(&handler, &mut token) } {
+        Ok(_) => log_dbg("powvideo: interceptor de red WebView2 registrado"),
+        Err(e) => log_dbg(&format!("powvideo: add_WebResourceRequested fallo: {:?}", e)),
+    }
 }
 
 fn spawn_mpv_ipc(pipe_path: String, cmd_rx: mpsc::Receiver<String>, evt_tx: mpsc::Sender<(String, f64)>) {
@@ -1392,7 +1404,14 @@ impl App {
     fn sync_player_window(&mut self) {
         #[cfg(windows)]
         if self.player_hwnd != 0 {
-            if let Some(r) = self.player_rect {
+            if let Some(r0) = self.player_rect {
+                // No tapar la barra inferior de controles (panel inferior fijo).
+                let bl = self.screen_rect.height() - 58.0;
+                let r = if r0.bottom() > bl && bl > r0.top() + 10.0 {
+                    egui::Rect::from_min_max(r0.min, egui::pos2(r0.max.x, bl))
+                } else {
+                    r0
+                };
                 if r.bottom() < 10.0 || r.top() > self.screen_rect.height() - 10.0 {
                     unsafe {
                         w32::ShowWindow(self.player_hwnd as *mut std::ffi::c_void, 0);
@@ -1491,7 +1510,14 @@ impl App {
 
     fn sync_webview_bounds(&mut self) {
         #[cfg(windows)]
-        let effective = if self.webview_fullscreen { Some(self.screen_rect) } else { self.player_rect };
+        let mut effective = if self.webview_fullscreen { Some(self.screen_rect) } else { self.player_rect };
+        if let Some(r) = effective {
+            // Dejar visible la barra inferior de controles tambien en fullscreen.
+            let bl = self.screen_rect.height() - 58.0;
+            if r.bottom() > bl && bl > r.top() + 10.0 {
+                effective = Some(egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, bl)));
+            }
+        }
         #[cfg(windows)]
         if let (Some(wv), Some(r)) = (&self.webview, effective) {
             if r.bottom() < 10.0 || r.top() > self.screen_rect.height() - 10.0 {
@@ -1978,7 +2004,7 @@ impl App {
         // recortar, centrado horizontalmente y en 16:9.
         if self.player_active() || self.pending_embed.is_some() || self.pending_webview.is_some() || self.webview.is_some() {
             let avail_w = ui.available_width();
-            let avail_h = (ui.available_height() - 8.0).max(180.0);
+            let avail_h = (self.screen_rect.height() - 170.0).max(180.0);
             let (width, height) = contain_16_9(avail_w, avail_h);
             ui.horizontal(|ui| {
                 let leftover = (avail_w - width).max(0.0);
@@ -2359,7 +2385,7 @@ fn start_player_server() -> u16 {
                         .unwrap_or_default();
                     let esc = src.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
                     let page = format!(
-                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}iframe{{width:100%;height:calc(100% + 54px);border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}</style></head><body><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><script>document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}iframe{{width:100%;height:calc(100% + 84px);border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}</style></head><body><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><script>document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
                         esc
                     );
                     ("200 OK", page)
