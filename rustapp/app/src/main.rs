@@ -183,6 +183,86 @@ fn log_dbg(msg: &str) {
         }
     }
 }
+/// Flujo directo capturado de la red del WebView (PowVideo/Streamplay tras el captcha).
+#[derive(Clone)]
+struct CapturedDirect {
+    url: String,
+    referer: String,
+    ua: String,
+    cookie: String,
+}
+
+#[cfg(windows)]
+fn pwstr_string(p: windows::core::PWSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut len = 0usize;
+        while *p.0.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
+    }
+}
+
+/// Registra un interceptor de recursos en el WebView2: cuando la pagina
+/// (tras resolver el captcha) pide el .m3u8/.mp4, lo guarda para que poll()
+/// cierre el WebView y reproduzca ese flujo en mpv con nuestros controles.
+#[cfg(windows)]
+fn register_powvideo_capture(wv: &wry::WebView, cap: &std::sync::Arc<std::sync::Mutex<Option<CapturedDirect>>>) {
+    use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
+    use windows::core::{BOOL, HSTRING, PWSTR};
+    use wry::WebViewExtWindows;
+    let webview = wv.webview();
+    for pat in ["https://*/*.m3u8*", "http://*/*.m3u8*", "https://*/*.mp4*", "http://*/*.mp4*"] {
+        let _ = unsafe { webview.AddWebResourceRequestedFilter(&HSTRING::from(pat), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL) };
+    }
+    let cap2 = cap.clone();
+    let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| unsafe {
+        let Some(args) = args else { return Ok(()); };
+        let request = args.Request()?;
+        let mut uri_pw = PWSTR::null();
+        request.Uri(&mut uri_pw)?;
+        let uri = pwstr_string(uri_pw);
+        let path = uri.split('?').next().unwrap_or("").split('#').next().unwrap_or("");
+        let lp = path.to_lowercase();
+        if !(lp.ends_with(".m3u8") || lp.ends_with(".mp4")) {
+            return Ok(());
+        }
+        let (mut referer, mut ua, mut cookie) = (String::new(), String::new(), String::new());
+        if let Ok(headers) = request.Headers() {
+            if let Ok(iter) = headers.GetIterator() {
+                let mut has = BOOL::default();
+                if iter.HasCurrentHeader(&mut has).is_ok() {
+                    while has.as_bool() {
+                        let mut k = PWSTR::null();
+                        let mut v = PWSTR::null();
+                        if iter.GetCurrentHeader(&mut k, &mut v).is_err() { break; }
+                        let (k2, v2) = (pwstr_string(k), pwstr_string(v));
+                        match k2.to_lowercase().as_str() {
+                            "referer" => referer = v2,
+                            "user-agent" => ua = v2,
+                            "cookie" => cookie = v2,
+                            _ => {}
+                        }
+                        if iter.MoveNext(&mut has).is_err() { break; }
+                    }
+                }
+            }
+        }
+        if let Ok(mut g) = cap2.lock() {
+            if g.is_none() {
+                *g = Some(CapturedDirect { url: uri, referer, ua, cookie });
+            }
+        }
+        Ok(())
+    }));
+    let mut token: i64 = 0;
+    let _ = unsafe { webview.add_WebResourceRequested(&handler, &mut token) };
+    log_dbg("powvideo: interceptor de red WebView2 registrado");
+}
+
 fn spawn_mpv_ipc(pipe_path: String, cmd_rx: mpsc::Receiver<String>, evt_tx: mpsc::Sender<(String, f64)>) {
     std::thread::spawn(move || {
         let mut file = None;
@@ -487,6 +567,8 @@ struct App {
     player_rect: Option<egui::Rect>,
     pending_embed: Option<String>,
     pending_webview: Option<(String, String)>, // (embed_url, referer)
+    webview_capture: Option<std::sync::Arc<std::sync::Mutex<Option<CapturedDirect>>>>,
+    pending_direct_headers: Option<(String, String, String)>, // (referer, user-agent, cookie) del directo capturado
     webview_fullscreen: bool,
     egui_ctx: egui::Context,
     ipc_tx: mpsc::Sender<String>,
@@ -600,6 +682,8 @@ impl App {
             player_rect: None,
             pending_embed: None,
             pending_webview: None,
+            webview_capture: None,
+            pending_direct_headers: None,
             webview_fullscreen: false,
             egui_ctx: ctx.clone(),
             ipc_tx,
@@ -668,6 +752,19 @@ impl App {
             log_dbg("mpv salio (try_wait Some)");
             self.stop_player();
             self.status_msg = "El reproductor (mpv) se cerró".to_string();
+        }
+        // PowVideo/Streamplay: si el WebView ya pidio el flujo (tras el
+        // captcha), dejar su reproductor y seguir en mpv con los controles
+        // propios, reenviando Referer/User-Agent/Cookie capturados.
+        if self.webview.is_some() {
+            let captured = self.webview_capture.as_ref().and_then(|arc| arc.lock().ok().and_then(|g| g.clone()));
+            if let Some(cap) = captured {
+                log_dbg(&format!("powvideo directo capturado -> mpv url={:.140}", cap.url));
+                self.stop_player();
+                self.pending_direct_headers = Some((cap.referer, cap.ua, cap.cookie));
+                self.start_embedded(&cap.url);
+                self.status_msg = "Reproduciendo en la app (controles propios)…".to_string();
+            }
         }
         let mut mpv_events: Vec<(String, f64)> = Vec::new();
         if let Some(rx) = &self.player_evt_rx {
@@ -1079,6 +1176,8 @@ impl App {
         self.mpv_duration = 0.0;
         self.mpv_volume = 100.0;
         self.mpv_drag_pos = None;
+        self.webview_capture = None;
+        self.pending_direct_headers = None;
         if let Some(mut child) = self.player_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1151,11 +1250,24 @@ impl App {
                 return;
             };
             let pipe_path = format!(r"\\.\pipe\nueva-web-mpv-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
-            let spawned = hidden_command(&player)
-                .arg(format!("--wid={}", hwnd as isize))
+            let mut cmd = hidden_command(&player);
+            cmd.arg(format!("--wid={}", hwnd as isize))
                 .arg("--osc=yes")
                 .arg("--input-vo-keyboard=yes")
-                .arg(format!("--input-ipc-server={}", pipe_path))
+                .arg(format!("--input-ipc-server={}", pipe_path));
+            if let Some((referer, ua, cookie)) = self.pending_direct_headers.take() {
+                if !referer.is_empty() {
+                    cmd.arg(format!("--referrer={}", referer));
+                }
+                if !ua.is_empty() {
+                    cmd.arg(format!("--user-agent={}", ua));
+                }
+                if !cookie.is_empty() {
+                    cmd.arg(format!("--http-header-fields=Cookie: {}", cookie));
+                }
+                log_dbg("mpv directo con cabeceras capturadas (referer/ua/cookie)");
+            }
+            let spawned = cmd
                 .arg(url)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -1254,6 +1366,8 @@ impl App {
                 position: wry::dpi::LogicalPosition::new(r.min.x as i32, r.min.y as i32).into(),
                 size: wry::dpi::LogicalSize::new(r.width().max(1.0) as u32, r.height().max(1.0) as u32).into(),
             };
+            let capture_arc = std::sync::Arc::new(std::sync::Mutex::new(None::<CapturedDirect>));
+            self.webview_capture = Some(capture_arc.clone());
             match wry::WebViewBuilder::new()
                 .with_url(page_url.clone())
                 .with_autoplay(true)
@@ -1268,6 +1382,7 @@ impl App {
                 .build_as_child(frame)
             {
                 Ok(wv) => {
+                    register_powvideo_capture(&wv, &capture_arc);
                     log_dbg(&format!("webview creado OK bounds={:?}", r));
                     self.webview = Some(wv);
                     self.webview_rect = Some(r);
