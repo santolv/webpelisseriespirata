@@ -32,6 +32,7 @@ enum Req {
     Detail(String),
     Episodes(String, String),
     Direct(String),
+    EmbedDuration(String),
     Report(String, String, String),
     SetCredentials(String, String),
 }
@@ -44,6 +45,7 @@ enum Resp {
     Detail(Result<Detail, String>),
     Episodes(Result<Vec<Episode>, String>),
     Direct(Result<Option<String>, String>),
+    EmbedDuration(Option<f64>),
     Report(Result<(), String>),
 }
 
@@ -60,6 +62,7 @@ fn spawn_worker() -> (mpsc::Sender<Req>, mpsc::Receiver<Resp>) {
                 Req::Detail(path) => Resp::Detail(st.detail(&path)),
                 Req::Episodes(show, season) => Resp::Episodes(st.episodes(&show, &season)),
                 Req::Direct(url) => Resp::Direct(st.direct_media(&url)),
+                Req::EmbedDuration(url) => Resp::EmbedDuration(st.embed_duration(&url)),
                 Req::Report(typ, id, problem) => Resp::Report(st.report(&typ, &id, &problem)),
                 Req::SetCredentials(user, pass) => Resp::Credentials(st.set_credentials(&user, &pass)),
             };
@@ -219,7 +222,9 @@ fn register_powvideo_capture(wv: &wry::WebView, cap: &std::sync::Arc<std::sync::
     use windows::core::{BOOL, HSTRING, PWSTR};
     use wry::WebViewExtWindows;
     let webview = wv.webview();
-    for pat in ["https://*/*.m3u8*", "http://*/*.m3u8*", "https://*/*.mp4*", "http://*/*.mp4*"] {
+    // Filtro amplio: el patron de PowVideo puede no acabar en .m3u8 en el
+    // path; se filtra dentro del handler y se diagnostican las demas.
+    for pat in ["https://*/*", "http://*/*"] {
         if let Err(e) = unsafe { webview.AddWebResourceRequestedFilter(&HSTRING::from(pat), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL) } {
             log_dbg(&format!("powvideo filtro {} fallo: {:?}", pat, e));
         }
@@ -235,10 +240,12 @@ fn register_powvideo_capture(wv: &wry::WebView, cap: &std::sync::Arc<std::sync::
         let lp = path.to_lowercase();
         if !(lp.ends_with(".m3u8") || lp.ends_with(".mp4")) {
             let low_uri = uri.to_lowercase();
-            if low_uri.contains(".m3u8") || lp.contains("/hls/") {
+            let host = uri.split('/').nth(2).unwrap_or("");
+            let diag_host = host.contains("powvideo") || host.contains("streamplay");
+            if low_uri.contains(".m3u8") || lp.contains("/hls/") || diag_host {
                 static DIAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 let n = DIAG.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if n < 15 {
+                if n < 20 {
                     log_dbg(&format!("powvideo red no capturada (revisar patron): {:.180}", uri));
                 }
             }
@@ -467,22 +474,28 @@ fn foreground_is_ours(_top_hwnd: usize) -> bool { false }
 /// destino de las teclas de transporte en la fase WebView (PowVideo).
 #[cfg(windows)]
 fn find_webview_widget(top_hwnd: usize) -> usize {
-    static FOUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static FOUND1: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static FOUND0: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     unsafe extern "system" fn cb(hwnd: w32::HWND, _lparam: isize) -> i32 {
-        if FOUND.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            let mut buf = [0u16; 64];
-            let n = w32::GetClassNameW(hwnd, buf.as_mut_ptr(), 64);
-            if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "Chrome_WidgetWin_1" {
-                FOUND.store(hwnd as usize, std::sync::atomic::Ordering::SeqCst);
+        let mut buf = [0u16; 64];
+        let n = w32::GetClassNameW(hwnd, buf.as_mut_ptr(), 64);
+        if n > 0 {
+            let cls = String::from_utf16_lossy(&buf[..n as usize]);
+            if cls == "Chrome_WidgetWin_1" && FOUND1.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                FOUND1.store(hwnd as usize, std::sync::atomic::Ordering::SeqCst);
+            } else if cls == "Chrome_WidgetWin_0" && FOUND0.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                FOUND0.store(hwnd as usize, std::sync::atomic::Ordering::SeqCst);
             }
         }
         0
     }
-    FOUND.store(0, std::sync::atomic::Ordering::SeqCst);
+    FOUND1.store(0, std::sync::atomic::Ordering::SeqCst);
+    FOUND0.store(0, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         w32::EnumChildWindows(top_hwnd as *mut std::ffi::c_void, cb, 0);
     }
-    FOUND.load(std::sync::atomic::Ordering::SeqCst)
+    let w1 = FOUND1.load(std::sync::atomic::Ordering::SeqCst);
+    if w1 != 0 { w1 } else { FOUND0.load(std::sync::atomic::Ordering::SeqCst) }
 }
 #[cfg(not(windows))]
 fn find_webview_widget(_top_hwnd: usize) -> usize { 0 }
@@ -624,6 +637,10 @@ struct App {
     prev_esc: bool,
     last_fs_toggle_ms: i64,
     webview_paused: bool,
+    webview_time_pos: f64,
+    webview_duration: f64,
+    webview_drag_pos: Option<f64>,
+    webview_tick: Option<std::time::Instant>,
     player_scroll_pending: bool,
     player_cmd_tx: Option<mpsc::Sender<String>>,
     player_evt_rx: Option<mpsc::Receiver<(String, f64)>>,
@@ -743,6 +760,10 @@ impl App {
             prev_esc: false,
             last_fs_toggle_ms: 0,
             webview_paused: false,
+            webview_time_pos: 0.0,
+            webview_duration: 0.0,
+            webview_drag_pos: None,
+            webview_tick: None,
             player_scroll_pending: false,
             player_cmd_tx: None,
             player_evt_rx: None,
@@ -846,6 +867,20 @@ impl App {
             log_dbg("mpv salio (try_wait Some)");
             self.stop_player();
             self.status_msg = "El reproductor (mpv) se cerró".to_string();
+        }
+        // Cronometro propio para la linea de tiempo en fase WebView
+        // (estimacion: suma mientras no este pausado por nuestros botones).
+        if self.webview.is_some() {
+            let now = std::time::Instant::now();
+            if let Some(last) = self.webview_tick {
+                if !self.webview_paused {
+                    self.webview_time_pos += (now - last).as_secs_f64();
+                    if self.webview_duration > 0.0 && self.webview_time_pos > self.webview_duration {
+                        self.webview_time_pos = self.webview_duration;
+                    }
+                }
+            }
+            self.webview_tick = Some(now);
         }
         // PowVideo/Streamplay: si el WebView ya pidio el flujo (tras el
         // captcha), dejar su reproductor y seguir en mpv con los controles
@@ -982,6 +1017,11 @@ impl App {
                     log_dbg(&format!("direct Err {}", e));
                     self.status_msg = format!("No se pudo preparar el vídeo: {}", e);
                 }
+                Resp::EmbedDuration(Some(d)) => {
+                    self.webview_duration = d;
+                    log_dbg(&format!("webview duracion embed = {:.0}s", d));
+                }
+                Resp::EmbedDuration(None) => {}
                 Resp::Report(Ok(())) => {
                     self.report_for = None;
                     self.report_text.clear();
@@ -1239,6 +1279,7 @@ impl App {
                     .unwrap_or_else(|| "https://hdfull.love/".to_string());
                 self.player_scroll_pending = true;
                 self.pending_webview = Some((url.clone(), referer));
+                self.send(Req::EmbedDuration(url.clone()), "");
                 self.status_msg = format!("Cargando {} en la app (resuelve su captcha ahí dentro)…", link.provider_name);
             }
             return;
@@ -1273,6 +1314,10 @@ impl App {
         self.webview_capture = None;
         self.pending_direct_headers = None;
         self.webview_paused = false;
+        self.webview_time_pos = 0.0;
+        self.webview_duration = 0.0;
+        self.webview_drag_pos = None;
+        self.webview_tick = None;
         if let Some(mut child) = self.player_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1688,6 +1733,29 @@ impl eframe::App for App {
                 .frame(egui::Frame::default().fill(SURFACE).inner_margin(egui::Margin::symmetric(8, 6)))
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        if self.webview.is_some() {
+                            ui.label(egui::RichText::new(fmt_time(self.webview_drag_pos.unwrap_or(self.webview_time_pos))).color(MUTED2).size(12.5));
+                            let mut tv = self.webview_drag_pos.unwrap_or(self.webview_time_pos);
+                            let wdur = self.webview_duration;
+                            let sresp = ui.add_sized([420.0, 24.0], egui::Slider::new(&mut tv, 0.0..=wdur).show_value(false));
+                            if sresp.dragged() {
+                                self.webview_drag_pos = Some(tv);
+                            }
+                            if sresp.drag_stopped() {
+                                let widget = find_webview_widget(self.top_hwnd);
+                                let steps = (((tv - self.webview_time_pos) / 10.0).round() as i32).clamp(-360, 360);
+                                if widget != 0 {
+                                    let vk = if steps >= 0 { 0x27 } else { 0x25 };
+                                    for _ in 0..steps.abs() {
+                                        send_key_to_player(widget, vk);
+                                    }
+                                }
+                                log_dbg(&format!("webview teclas seek abs -> {:.0} (pasos10 {})", tv, steps));
+                                self.webview_time_pos = tv;
+                                self.webview_drag_pos = None;
+                            }
+                            ui.label(egui::RichText::new(if wdur > 0.0 { fmt_time(wdur) } else { "--:--".to_string() }).color(MUTED2).size(12.5));
+                        }
                         if self.player_child.is_some() {
                             ui.label(egui::RichText::new(fmt_time(self.mpv_drag_pos.unwrap_or(self.mpv_time_pos))).color(MUTED2).size(12.5));
                             let mut tv = self.mpv_drag_pos.unwrap_or(self.mpv_time_pos);
@@ -1743,10 +1811,13 @@ impl eframe::App for App {
                             }
                             if ui.add(pill_btn("-10 s")).clicked() {
                                 if wv_hwnd != 0 { send_key_to_player(wv_hwnd, 0x25); send_key_to_player(wv_hwnd, 0x25); }
+                                self.webview_time_pos = (self.webview_time_pos - 10.0).max(0.0);
                                 log_dbg(&format!("webview tecla -10 widget={}", wv_hwnd));
                             }
                             if ui.add(pill_btn("+10 s")).clicked() {
                                 if wv_hwnd != 0 { send_key_to_player(wv_hwnd, 0x27); send_key_to_player(wv_hwnd, 0x27); }
+                                self.webview_time_pos += 10.0;
+                                if self.webview_duration > 0.0 && self.webview_time_pos > self.webview_duration { self.webview_time_pos = self.webview_duration; }
                                 log_dbg(&format!("webview tecla +10 widget={}", wv_hwnd));
                             }
                             let fs_label = if self.webview_fullscreen { "Salir de pantalla completa" } else { "Pantalla completa" };
@@ -2385,7 +2456,7 @@ fn start_player_server() -> u16 {
                         .unwrap_or_default();
                     let esc = src.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
                     let page = format!(
-                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}iframe{{width:100%;height:calc(100% + 84px);border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}</style></head><body><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><script>document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}iframe{{width:100%;height:calc(100% - 44px);border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}</style></head><body><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><script>document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
                         esc
                     );
                     ("200 OK", page)

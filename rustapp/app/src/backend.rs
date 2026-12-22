@@ -1617,6 +1617,24 @@ fn valid_detail_path(p: &str) -> bool {
         None => false,
     }
 }
+fn scan_duration(html: &str) -> f64 {
+    for key in ["\"duration\":", "duration:"] {
+        let mut from = 0usize;
+        while let Some(rel) = html[from..].find(key) {
+            let pos = from + rel + key.len();
+            let rest = &html[pos..];
+            let num: String = rest.trim_start_matches(|c: char| c == ' ' || c == '"' || c == '\'' || c == '\t' || c == '\n' || c == '\r').chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            if let Ok(v) = num.parse::<f64>() {
+                if v > 0.0 && v < 86400.0 {
+                    return v;
+                }
+            }
+            from = pos;
+        }
+    }
+    0.0
+}
+
 fn direct_route(st: &State, embed_url: &str) -> Result<(u16, String, String), String> {
     let host = embed_url
         .strip_prefix("https://")
@@ -1635,12 +1653,13 @@ fn direct_route(st: &State, embed_url: &str) -> Result<(u16, String, String), St
     let (m3u8, mp4) = scan_media(&clean);
     let low = clean.to_lowercase();
     let needs = (low.contains("recaptcha") || low.contains("hcaptcha") || low.contains("turnstile")) && m3u8.is_none() && mp4.is_none();
+    let duration = scan_duration(&clean);
     let value = if let Some(src) = m3u8 {
-        format!("{{\"src\":{},\"type\":\"hls\",\"requiresCaptcha\":false}}", js(&src))
+        format!("{{\"src\":{},\"type\":\"hls\",\"requiresCaptcha\":false,\"duration\":{}}}", js(&src), duration)
     } else if let Some(src) = mp4 {
-        format!("{{\"src\":{},\"type\":\"mp4\",\"requiresCaptcha\":false}}", js(&src))
+        format!("{{\"src\":{},\"type\":\"mp4\",\"requiresCaptcha\":false,\"duration\":{}}}", js(&src), duration)
     } else {
-        format!("{{\"src\":null,\"type\":null,\"requiresCaptcha\":{needs}}}")
+        format!("{{\"src\":null,\"type\":null,\"requiresCaptcha\":{needs},\"duration\":{}}}", duration)
     };
     Ok((200, "application/json; charset=utf-8".into(), value))
 }
@@ -1962,6 +1981,12 @@ impl State {
             "/serie/",
         )?;
         Ok(parse_episodes(&out))
+    }
+
+    pub(crate) fn embed_duration(&self, embed_url: &str) -> Option<f64> {
+        let (_status, _ctype, body) = direct_route(self, embed_url).ok()?;
+        let d = json_field(&body, "duration");
+        d.parse::<f64>().ok().filter(|v| *v > 0.0)
     }
 
     pub(crate) fn direct_media(&self, embed_url: &str) -> Result<Option<String>, String> {
