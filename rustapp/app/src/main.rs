@@ -709,6 +709,7 @@ struct App {
     webview_duration: f64,
     webview_drag_pos: Option<f64>,
     webview_tick: Option<std::time::Instant>,
+    show_episode_info: bool,
     autoplay_pending: bool,
     scroll_to_links: bool,
     links_rect: Option<egui::Rect>,
@@ -836,6 +837,7 @@ impl App {
             webview_duration: 0.0,
             webview_drag_pos: None,
             webview_tick: None,
+            show_episode_info: false,
             autoplay_pending: false,
             scroll_to_links: false,
             links_rect: None,
@@ -923,6 +925,7 @@ impl App {
         self.view = View::Detail;
         self.detail = None;
         self.autoplay_pending = false;
+        self.show_episode_info = false;
         self.scroll_to_links = false;
         self.links_rect = None;
         self.episodes.clear();
@@ -1886,6 +1889,59 @@ impl eframe::App for App {
                 }
             }
         }
+        // Teclado del reproductor (sobre nuestros botones): ESPACIO pausa,
+        // ←/→ ∓10 s, ↑/↓ volumen. Si hay un campo de texto con foco, no interferir.
+        if self.player_child.is_some() || self.webview.is_some() {
+            let typing = ctx.memory(|m| m.focused().is_some());
+            if !typing {
+                if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                    if self.player_child.is_some() {
+                        let target = !self.player_paused;
+                        self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"pause\",{}]}}", target));
+                        self.player_paused = target;
+                    } else if self.webview.is_some() {
+                        self.webview_paused = !self.webview_paused;
+                        let w = find_webview_widget(self.top_hwnd);
+                        if w != 0 { send_key_to_player(w, 0x20); }
+                        log_dbg(&format!("webview tecla ESPACIO widget={}", w));
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    if self.player_child.is_some() {
+                        self.mpv_cmd("{\"command\":[\"seek\",10,\"relative\"]}".to_string());
+                    } else if self.webview.is_some() {
+                        let w = find_webview_widget(self.top_hwnd);
+                        if w != 0 { send_key_to_player(w, 0x27); send_key_to_player(w, 0x27); }
+                        self.webview_time_pos += 10.0;
+                        if self.webview_duration > 0.0 && self.webview_time_pos > self.webview_duration { self.webview_time_pos = self.webview_duration; }
+                        log_dbg(&format!("webview tecla → widget={}", w));
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    if self.player_child.is_some() {
+                        self.mpv_cmd("{\"command\":[\"seek\",-10,\"relative\"]}".to_string());
+                    } else if self.webview.is_some() {
+                        let w = find_webview_widget(self.top_hwnd);
+                        if w != 0 { send_key_to_player(w, 0x25); send_key_to_player(w, 0x25); }
+                        self.webview_time_pos = (self.webview_time_pos - 10.0).max(0.0);
+                        log_dbg(&format!("webview tecla ← widget={}", w));
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) || ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    let up = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
+                    if self.player_child.is_some() {
+                        let v = if up { (self.mpv_volume + 10.0).clamp(0.0, 130.0) } else { (self.mpv_volume - 10.0).clamp(0.0, 130.0) };
+                        self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v));
+                        self.mpv_volume = v;
+                    } else if self.webview.is_some() {
+                        let w = find_webview_widget(self.top_hwnd);
+                        let vk = if up { 0x26 } else { 0x28 };
+                        if w != 0 { for _ in 0..5 { send_key_to_player(w, vk); } }
+                        log_dbg(&format!("webview tecla volumen {} widget={}", if up { "+" } else { "-" }, w));
+                    }
+                }
+            }
+        }
         self.top_hwnd = get_top_hwnd(frame);
         self.top_ppp = ctx.pixels_per_point();
         if self.pending_embed.is_some() {
@@ -2158,19 +2214,45 @@ impl App {
             .map(|(i, _)| i);
 
         // Contenedor centrado (máx. 980px) con márgenes amplios, sobre negro puro.
-        let center_margin = ((ui.available_width() - 980.0) / 2.0).max(0.0);
+        let container_w = if kind == "episode" || kind == "serie" { (ui.available_width() - 48.0).max(320.0) } else { 980.0 };
+        let center_margin = ((ui.available_width() - container_w) / 2.0).max(0.0);
         ui.horizontal(|ui| {
             ui.add_space(center_margin);
             ui.vertical(|ui| {
-                ui.set_width(980.0);
+                ui.set_width(container_w);
+        if kind == "episode" {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("EPISODIO").strong().size(12.0).color(RED_SMALL));
+                ui.label(egui::RichText::new(&title).strong().size(19.0).color(WHITE));
+                if let Some(sub) = &subtitle {
+                    if !sub.is_empty() {
+                        ui.label(egui::RichText::new(sub).size(14.0).color(MUTED2));
+                    }
+                }
+                if let Some(idx) = best_idx {
+                    if ui.add(pill_btn("▶ Reproducir")).clicked() {
+                        let link = self.detail.as_ref().unwrap().links[idx].clone();
+                        self.play_link(&link);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lbl = if self.show_episode_info { "Ocultar información" } else { "ℹ Información" };
+                    if ui.add(pill_btn(lbl)).clicked() {
+                        self.show_episode_info = !self.show_episode_info;
+                    }
+                });
+            });
+            ui.add_space(10.0);
+        }
         // Banner limpio (sin degradados ni texto encima), metadatos, título y acciones
-        if !poster.is_empty() {
+        if !poster.is_empty() && kind != "episode" {
             let fanart = fanart_url(&poster);
             let hero_url = if fanart.is_empty() { poster.clone() } else { fanart };
             let width = ui.available_width();
             let height = (width * 9.0 / 16.0).clamp(200.0, 420.0);
             self.show_backdrop(ui, ctx, &hero_url, width, height, &title, subtitle.as_deref());
         }
+        if kind != "episode" {
         ui.add_space(16.0);
         {
             let kind_label = if kind == "movie" { "ESTRENO" } else if kind == "episode" { "EPISODIO" } else { "SERIE" };
@@ -2244,6 +2326,7 @@ impl App {
             });
         });
         ui.add_space(10.0);
+        }
 
         // Área del reproductor incrustado (mpv con --wid / WebView2): ajuste
         // contain al ancho Y alto visibles de la ventana, sin desbordar ni
@@ -2268,11 +2351,178 @@ impl App {
             });
             // Controles justo debajo del reproductor (ambos proveedores).
             self.player_controls_ui(ui, ctx);
+            if kind == "episode" && self.show_episode_info {
+                ui.add_space(10.0);
+                if !poster.is_empty() {
+                    let fanart = fanart_url(&poster);
+                    let hero_url = if fanart.is_empty() { poster.clone() } else { fanart };
+                    let width = ui.available_width();
+                    let height = (width * 9.0 / 16.0).clamp(200.0, 420.0);
+                    self.show_backdrop(ui, ctx, &hero_url, width, height, &title, subtitle.as_deref());
+                }
+                ui.add_space(16.0);
+                {
+                    let kind_label = if kind == "movie" { "ESTRENO" } else if kind == "episode" { "EPISODIO" } else { "SERIE" };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(kind_label).strong().size(13.0).color(RED_SMALL));
+                        if let Some(y) = year {
+                            ui.label(egui::RichText::new("·").color(MUTED));
+                            ui.label(egui::RichText::new(y.to_string()).size(15.0));
+                        }
+                        if let Some(r) = imdb_rating {
+                            ui.label(egui::RichText::new("·").color(MUTED));
+                            ui.label(egui::RichText::new(format!("★ {:.1}", r)).size(15.0));
+                        }
+                        if !genres_list.is_empty() {
+                            ui.label(egui::RichText::new("·").color(MUTED));
+                            ui.label(egui::RichText::new(genres_list.join(", ")).size(15.0).color(DESC_TEXT));
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(&title).strong().size(40.0).color(WHITE));
+                if let Some(sub) = &subtitle {
+                    if !sub.is_empty() {
+                        ui.label(egui::RichText::new(sub).strong().size(20.0).color(MUTED2));
+                    }
+                }
+                ui.add_space(14.0);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(idx) = best_idx {
+                        if ui.add(egui::Button::new(egui::RichText::new("▶ Reproducir").strong().size(17.0).color(WHITE)).fill(ACCENT).corner_radius(egui::CornerRadius::same(10)).min_size(egui::vec2(190.0, 52.0))).clicked() {
+                            let link = self.detail.as_ref().unwrap().links[idx].clone();
+                            self.play_link(&link);
+                        }
+                    }
+                    if has_streams && ui.add(pill_btn("Servidores ▾")).clicked() {
+                        self.tab = DetailTab::Online;
+                        self.fix_lang_for_tab();
+                        self.scroll_to_links = true;
+                    }
+                    if has_trailer && ui.add(pill_btn("Tráiler")).clicked() {
+                        self.tab = DetailTab::Trailer;
+                        self.scroll_to_links = true;
+                    }
+                    if let Some(prev) = &prev_episode {
+                        let p = prev.clone();
+                        if ui.add(pill_btn("« Previo")).clicked() {
+                            self.open_detail(&p);
+                            self.autoplay_pending = true;
+                        }
+                    }
+                    if kind == "episode" && ui.add(pill_btn("Episodios")).clicked() {
+                        self.open_detail(&format!("/serie/{}", perma));
+                    }
+                    if let Some(next) = &next_episode {
+                        let n = next.clone();
+                        if ui.add(pill_btn("Siguiente »")).clicked() {
+                            self.open_detail(&n);
+                            self.autoplay_pending = true;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ghost_link_btn("Ver en HDFull ↗")).clicked() {
+                            open_external(&format!("https://hdfull.love{}", path));
+                        }
+                        if let Some(id) = &imdb_id {
+                            let url = format!("https://imdb.com/title/{}", id);
+                            if ui.add(ghost_link_btn("IMDb ↗")).clicked() {
+                                open_external(&url);
+                            }
+                        }
+                    });
+                });
+            }
             ui.add_space(10.0);
         } else {
             self.player_rect = None;
         }
 
+        // Series: indice estilo Netflix (temporadas a la izquierda,
+        // episodios a la derecha). Solo en fichas de serie.
+        if kind == "serie" && !seasons.is_empty() && show_id.is_some() {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(300.0);
+                    ui.label(egui::RichText::new("SERIE").strong().size(12.0).color(RED_SMALL));
+                    ui.add_space(8.0);
+                    let eps_count = self.episodes.len();
+                    for (n, label) in &seasons {
+                        let selected = self.episodes_season == Some(*n);
+                        let count_txt = if selected && eps_count > 0 { format!("{} episodios", eps_count) } else { String::new() };
+                        let (rect, rr) = ui.allocate_exact_size(egui::vec2(300.0, 38.0), egui::Sense::click());
+                        let p = ui.painter();
+                        if selected {
+                            p.rect_filled(rect, 8.0, SURFACE);
+                            p.rect_stroke(rect, egui::CornerRadius::same(8), egui::Stroke::new(1.5_f32, WHITE), egui::StrokeKind::Inside);
+                        } else if rr.hovered() {
+                            p.rect_filled(rect, 8.0, SURFACE);
+                        }
+                        let season_txt = if label == "Especiales" { "Especiales".to_string() } else { format!("Temporada {}", n) };
+                        p.text(egui::pos2(rect.left() + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, season_txt, egui::FontId::proportional(17.0), if selected { WHITE } else { MUTED2 });
+                        if !count_txt.is_empty() {
+                            p.text(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Align2::RIGHT_CENTER, &count_txt, egui::FontId::proportional(13.0), MUTED2);
+                        }
+                        if rr.clicked() {
+                            self.episodes_season = Some(*n);
+                            if let Some(show) = &show_id {
+                                self.pending = true;
+                                let _ = self.tx.send(Req::Episodes(show.clone(), n.to_string()));
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    let sel = self.episodes_season.unwrap_or(0);
+                    ui.label(egui::RichText::new(format!("Temporada {}", sel)).strong().size(20.0).color(WHITE));
+                    ui.add_space(8.0);
+                    let eps = self.episodes.clone();
+                    if eps.is_empty() {
+                        ui.label(egui::RichText::new("Cargando episodios…").color(MUTED));
+                    }
+                    for ep in &eps {
+                        let ep_path = format!("/serie/{}/temporada-{}/episodio-{}", perma, ep.season, ep.episode);
+                        let thumb = if ep.thumbnail.is_empty() { String::new() } else { format!("https://hdfullcdn.cc/tthumb/130x190/{}", ep.thumbnail) };
+                        let t = format!("{}x{} — {}", ep.season, ep.episode, if ep.title_es.is_empty() { &ep.title_en } else { &ep.title_es });
+                        let mut meta = ep.languages.join(", ");
+                        if !ep.date_aired.is_empty() {
+                            if !meta.is_empty() { meta.push_str(" · "); }
+                            meta.push_str(&ep.date_aired);
+                        }
+                        let mut ep_clicked = false;
+                        let row = ui.horizontal(|ui| {
+                            let thumb_resp = self.show_poster(ui, ctx, &thumb, 320.0, 180.0);
+                            if thumb_resp.clicked() {
+                                ep_clicked = true;
+                            }
+                            ui.vertical(|ui| {
+                                if ui.add(egui::Button::new(egui::RichText::new(&t).strong().size(17.0).color(WHITE)).frame(false)).clicked() {
+                                    ep_clicked = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new(&meta).color(MUTED).size(13.0));
+                            });
+                        });
+                        let rr = row.response;
+                        if rr.hovered() {
+                            ui.painter().rect_stroke(rr.rect.expand(2.0), egui::CornerRadius::same(10), egui::Stroke::new(1.5_f32, WHITE), egui::StrokeKind::Inside);
+                        }
+                        if ep_clicked || rr.clicked() {
+                            self.open_detail(&ep_path);
+                            self.autoplay_pending = true;
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+            ui.add_space(14.0);
+        }
+
+        if kind != "episode" || self.show_episode_info {
         ui.horizontal_top(|ui| {
             self.show_poster(ui, ctx, &poster, 240.0, 360.0);
             ui.vertical(|ui| {
@@ -2300,54 +2550,13 @@ impl App {
 
             });
         });
+        }
 
             });
         });
 
-        // Temporadas / episodios (series)
-        if kind == "serie" && !seasons.is_empty() && show_id.is_some() {
-            ui.add_space(10.0);
-            ui.label(egui::RichText::new("Temporadas").strong().size(16.0));
-            ui.horizontal_wrapped(|ui| {
-                for (n, label) in &seasons {
-                    let selected = self.episodes_season == Some(*n);
-                    let text = if label == "Especiales" { "Especiales".to_string() } else { format!("T{}", n) };
-                    if ui.selectable_label(selected, text).clicked() {
-                        self.episodes_season = Some(*n);
-                        if let Some(show) = &show_id {
-                            self.send(Req::Episodes(show.clone(), n.to_string()), "Cargando episodios…");
-                        }
-                    }
-                }
-            });
-            let eps = self.episodes.clone();
-            for ep in &eps {
-                let ep_path = format!("/serie/{}/temporada-{}/episodio-{}", perma, ep.season, ep.episode);
-                ui.horizontal(|ui| {
-                    let thumb = if ep.thumbnail.is_empty() {
-                        String::new()
-                    } else {
-                        format!("https://hdfullcdn.cc/tthumb/130x190/{}", ep.thumbnail)
-                    };
-                    self.show_poster(ui, ctx, &thumb, 46.0, 68.0);
-                    ui.vertical(|ui| {
-                        let t = format!("{}x{} — {}", ep.season, ep.episode, if ep.title_es.is_empty() { &ep.title_en } else { &ep.title_es });
-                        if ui.add(egui::Button::new(egui::RichText::new(t).strong()).frame(false)).clicked() {
-                            self.open_detail(&ep_path);
-                            self.autoplay_pending = true;
-                        }
-                        let mut meta = ep.languages.join(", ");
-                        if !ep.date_aired.is_empty() {
-                            if !meta.is_empty() { meta.push_str(" · "); }
-                            meta.push_str(&ep.date_aired);
-                        }
-                        ui.label(egui::RichText::new(meta).color(MUTED).small());
-                    });
-                });
-                ui.separator();
-            }
-        }
 
+        if kind != "episode" || self.show_episode_info {
         // Pestañas Trailer / Online / Descargas
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -2425,6 +2634,7 @@ impl App {
                     });
                 }
             });
+        }
         }
     }
 
