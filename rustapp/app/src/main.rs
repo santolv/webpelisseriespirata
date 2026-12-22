@@ -912,6 +912,11 @@ impl App {
             self.player_fullscreen = enter;
             self.webview_fullscreen = false;
             self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"fullscreen\",{}]}}", enter));
+            // mpv incrustado solo puede llenar su contenedor: la ventana de
+            // la app tambien va a pantalla completa para que el contenedor
+            // sea todo el monitor (el layout de fullscreen solo dibuja el
+            // reproductor + controles, sin cabecera ni ficha).
+            self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enter));
         } else if self.webview.is_some() {
             self.webview_fullscreen = enter;
             self.player_fullscreen = false;
@@ -1107,7 +1112,13 @@ impl App {
                 "duration" => self.mpv_duration = val,
                 "pause" => self.player_paused = val > 0.5,
                 "volume" => self.mpv_volume = val,
-                "fullscreen" => self.player_fullscreen = val > 0.5,
+                "fullscreen" => {
+                    let was = self.player_fullscreen;
+                    self.player_fullscreen = val > 0.5;
+                    if was && !self.player_fullscreen {
+                        self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1760,14 +1771,7 @@ impl App {
 
     fn sync_webview_bounds(&mut self) {
         #[cfg(windows)]
-        let mut effective = if self.webview_fullscreen { Some(self.screen_rect) } else { self.player_rect };
-        if let Some(r) = effective {
-            // Dejar visible la barra inferior de controles tambien en fullscreen.
-            let bl = self.screen_rect.height() - 58.0;
-            if r.bottom() > bl && bl > r.top() + 10.0 {
-                effective = Some(egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, bl)));
-            }
-        }
+        let effective = self.player_rect;
         #[cfg(windows)]
         if let (Some(wv), Some(r)) = (&self.webview, effective) {
             if r.bottom() < 10.0 || r.top() > self.screen_rect.height() - 10.0 {
@@ -1862,6 +1866,21 @@ impl eframe::App for App {
         }
         if self.pending || self.player_active() || self.webview.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
+        }
+
+        // Pantalla completa real del reproductor: solo video + controles
+        // (sin cabecera ni ficha alrededor).
+        if (self.player_fullscreen && self.player_child.is_some()) || (self.webview_fullscreen && self.webview.is_some()) {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let avail = ui.available_rect_before_wrap();
+                let vh = (avail.height() - 92.0).max(120.0);
+                let (prect, _resp) = ui.allocate_exact_size(egui::vec2(avail.width(), vh), egui::Sense::hover());
+                self.player_rect = Some(prect);
+                self.sync_player_window();
+                self.sync_webview_bounds();
+                self.player_controls_ui(ui, ctx);
+            });
+            return;
         }
 
         egui::TopBottomPanel::top("header")
