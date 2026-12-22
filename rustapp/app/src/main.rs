@@ -1471,6 +1471,21 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
         }
+        // F11 siempre: entrar/salir de pantalla completa. ESC siempre sale.
+        {
+            let f11 = ctx.input(|i| i.key_pressed(egui::Key::F11));
+            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if f11 || esc {
+                let any_fs = self.player_fullscreen || self.webview_fullscreen;
+                let enter = f11 && !any_fs && (self.player_child.is_some() || self.webview.is_some());
+                self.player_fullscreen = enter && self.player_child.is_some();
+                self.webview_fullscreen = enter && !self.player_fullscreen && self.webview.is_some();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enter && (self.player_fullscreen || self.webview_fullscreen)));
+                if f11 || any_fs {
+                    log_dbg(&format!("fullscreen por teclado -> enter={}", enter));
+                }
+            }
+        }
         self.top_hwnd = get_top_hwnd(frame);
         self.top_ppp = ctx.pixels_per_point();
         if self.pending_embed.is_some() {
@@ -1606,7 +1621,7 @@ impl eframe::App for App {
                                 self.webview_fullscreen = !self.webview_fullscreen;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.webview_fullscreen));
                             }
-                            ui.label(egui::RichText::new("El captcha y los botones del vídeo son del propio servidor (PowVideo/Streamplay)").color(MUTED).small());
+                            ui.label(egui::RichText::new("Tras el captcha, el directo pasa a mpv con nuestros controles (F11 = pantalla completa)").color(MUTED).small());
                         }
                     });
                 });
@@ -2237,7 +2252,7 @@ fn start_player_server() -> u16 {
                         .unwrap_or_default();
                     let esc = src.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
                     let page = format!(
-                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}iframe{{width:100%;height:100%;border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}</style></head><body><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><script>document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}iframe{{width:100%;height:calc(100% + 54px);border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}</style></head><body><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><script>document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
                         esc
                     );
                     ("200 OK", page)
