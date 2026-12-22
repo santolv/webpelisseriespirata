@@ -2419,7 +2419,8 @@ impl App {
                 if leftover > 2.0 {
                     ui.add_space(leftover / 2.0);
                 }
-                let (prect, _presp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+                let vh = if self.player_child.is_some() { (height - 64.0).max(120.0) } else { height };
+                let (prect, _presp) = ui.allocate_exact_size(egui::vec2(width, vh), egui::Sense::hover());
                 self.player_rect = Some(prect);
                 if self.player_scroll_pending {
                     self.player_scroll_pending = false;
@@ -2428,8 +2429,13 @@ impl App {
                 self.sync_player_window();
                 self.sync_webview_bounds();
             });
-            // Sin franja de controles fuera del video en ventana normal:
-            // dentro manda el OSC de mpv / el overlay del contenedor WebView.
+            // Controles integrados en la franja inferior de la caja del
+            // reproductor (mpv: egui no puede pintar sobre su ventana nativa,
+            // por eso la franja va dentro del borde del reproductor, pegada
+            // al video; WebView: overlay HTML dentro del video).
+            if self.player_child.is_some() {
+                self.player_controls_ui(ui, ctx);
+            }
             if kind == "episode" && self.show_episode_info {
                 ui.add_space(10.0);
                 if !poster.is_empty() {
