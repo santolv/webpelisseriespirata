@@ -1325,7 +1325,7 @@ impl App {
         }
         if let Some(t) = dragged_to {
             if bar_resp.drag_stopped() || bar_resp.clicked() {
-                let cur = self.mpv_drag_pos.unwrap_or(self.mpv_time_pos).max(0.0);
+                let cur = self.mpv_time_pos.max(0.0);
                 let delta = t - cur;
                 if delta.abs() > 1e-6 {
                     self.mpv_cmd(format!("{{\"command\":[\"seek\",{:.3},\"relative\"]}}", delta));
