@@ -709,6 +709,7 @@ struct App {
     webview_duration: f64,
     webview_drag_pos: Option<f64>,
     webview_tick: Option<std::time::Instant>,
+    webview_last_push: Option<std::time::Instant>,
     show_episode_info: bool,
     autoplay_pending: bool,
     scroll_to_links: bool,
@@ -837,6 +838,7 @@ impl App {
             webview_duration: 0.0,
             webview_drag_pos: None,
             webview_tick: None,
+            webview_last_push: None,
             show_episode_info: false,
             autoplay_pending: false,
             scroll_to_links: false,
@@ -955,6 +957,21 @@ impl App {
             }
         } else if self.webview.is_some() {
             let w = find_webview_widget(self.top_hwnd);
+            if let Some(t) = cmd.strip_prefix("seekabs:") {
+                if let Ok(tv) = t.parse::<f64>() {
+                    let steps = (((tv - self.webview_time_pos) / 10.0).round() as i32).clamp(-360, 360);
+                    if w != 0 {
+                        let vk = if steps >= 0 { 0x27 } else { 0x25 };
+                        for _ in 0..steps.abs() {
+                            send_key_to_player(w, vk);
+                        }
+                    }
+                    log_dbg(&format!("overlay cmd seekabs -> {:.0} (pasos10 {})", tv, steps));
+                    self.webview_time_pos = tv;
+                    self.webview_drag_pos = None;
+                }
+                return;
+            }
             match cmd {
                 "pause" => { self.webview_paused = !self.webview_paused; if w != 0 { send_key_to_player(w, 0x20); } }
                 "seek:-10" => { if w != 0 { send_key_to_player(w, 0x25); send_key_to_player(w, 0x25); } self.webview_time_pos = (self.webview_time_pos - 10.0).max(0.0); }
@@ -1154,6 +1171,16 @@ impl App {
                 }
             }
             self.webview_tick = Some(now);
+            let push_due = match self.webview_last_push {
+                None => true,
+                Some(t) => t.elapsed() >= Duration::from_millis(500),
+            };
+            if push_due {
+                self.webview_last_push = Some(now);
+                if let Some(wv) = &self.webview {
+                    let _ = wv.evaluate_script(&format!("__setProgress({:.0}, {:.0})", self.webview_time_pos, self.webview_duration));
+                }
+            }
         }
         // PowVideo/Streamplay: si el WebView ya pidio el flujo (tras el
         // captcha), dejar su reproductor y seguir en mpv con los controles
@@ -1613,6 +1640,7 @@ impl App {
         self.webview_duration = 0.0;
         self.webview_drag_pos = None;
         self.webview_tick = None;
+        self.webview_last_push = None;
         if let Some(mut child) = self.player_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1688,6 +1716,7 @@ impl App {
             let mut cmd = hidden_command(&player);
             cmd.arg(format!("--wid={}", hwnd as isize))
                 .arg("--osc=yes")
+                .arg("--script-opts=osc-hidetimeout=2500")
                 .arg("--input-vo-keyboard=yes")
                 .arg(format!("--input-ipc-server={}", pipe_path));
             // F11/ESC los gestiona la app (poll por GetAsyncKeyState): que mpv no los consuma.
@@ -2399,8 +2428,8 @@ impl App {
                 self.sync_player_window();
                 self.sync_webview_bounds();
             });
-            // Controles justo debajo del reproductor (ambos proveedores).
-            self.player_controls_ui(ui, ctx);
+            // Sin franja de controles fuera del video en ventana normal:
+            // dentro manda el OSC de mpv / el overlay del contenedor WebView.
             if kind == "episode" && self.show_episode_info {
                 ui.add_space(10.0);
                 if !poster.is_empty() {
@@ -2900,7 +2929,7 @@ fn start_player_server() -> u16 {
                         .unwrap_or_default();
                     let esc = src.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
                     let page = format!(
-                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}#wrap{{position:relative;width:100%;height:100%}}iframe{{width:100%;height:calc(100% - 44px);border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}#bar{{position:absolute;left:0;right:0;bottom:44px;display:flex;gap:6px;align-items:center;padding:8px 10px;background:linear-gradient(transparent,rgba(0,0,0,.65));opacity:.25;transition:opacity .25s}}#bar:hover{{opacity:1}}#bar button{{background:rgba(20,20,20,.55);color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:20px;padding:4px 9px;cursor:pointer;font-size:12px}}#bar button:hover{{background:rgba(212,0,0,.75)}}</style></head><body><div id=\"wrap\"><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><div id=\"bar\"><button onclick=\"ipc('cmd:back')\">←</button><button onclick=\"ipc('cmd:seek:-10')\">-10 s</button><button onclick=\"ipc('cmd:pause')\">▶/⏸</button><button onclick=\"ipc('cmd:seek:+10')\">+10 s</button><button onclick=\"ipc('cmd:vol:-')\">Vol -</button><button onclick=\"ipc('cmd:vol:+')\">Vol +</button><button onclick=\"ipc('cmd:fullscreen')\">Pantalla completa</button></div></div><script>function ipc(m){{try{{window.ipc.postMessage(m);}}catch(e){{}}}}document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}#wrap{{position:relative;width:100%;height:100%}}iframe{{width:100%;height:calc(100% - 44px);border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}#tag{{position:absolute;top:10px;left:14px;color:#fff;font-size:13px;text-shadow:0 1px 4px rgba(0,0,0,.8);pointer-events:none}}#bar{{position:absolute;left:0;right:0;bottom:44px;padding:8px 12px 10px;background:linear-gradient(transparent,rgba(0,0,0,.65));opacity:.25;transition:opacity .25s}}#bar:hover{{opacity:1}}#track{{height:3px;background:rgba(255,255,255,.25);border-radius:2px;cursor:pointer;margin:0 2px 8px}}#fill{{height:100%;width:0%;background:#fff;border-radius:2px}}#row{{display:flex;gap:6px;align-items:center}}#bar button{{background:rgba(20,20,20,.55);color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:20px;padding:4px 9px;cursor:pointer;font-size:12px}}#bar button:hover{{background:rgba(212,0,0,.75)}}#tlab{{color:#fff;font-size:12px;margin-left:4px;text-shadow:0 1px 3px rgba(0,0,0,.8)}}</style></head><body><div id=\"wrap\"><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><div id=\"tag\">Reproduciendo en la app…</div><div id=\"bar\"><div id=\"track\"><div id=\"fill\"></div></div><div id=\"row\"><button onclick=\"ipc('cmd:back')\">←</button><button onclick=\"ipc('cmd:seek:-10')\">-10 s</button><button onclick=\"ipc('cmd:pause')\">▶/⏸</button><button onclick=\"ipc('cmd:seek:+10')\">+10 s</button><button onclick=\"ipc('cmd:vol:-')\">Vol -</button><button onclick=\"ipc('cmd:vol:+')\">Vol +</button><span id=\"tlab\">0:00 / --:--</span><span style=\"flex:1\"></span><button onclick=\"ipc('cmd:fullscreen')\">Pantalla completa</button></div></div></div><script>function ipc(m){{try{{window.ipc.postMessage(m);}}catch(e){{}}}}var __dur=0;function fmt(s){{s=Math.max(0,Math.floor(s));var m=Math.floor(s/60);var r=s%60;return m+':'+('0'+r).slice(-2);}}function __setProgress(cur,dur){{__dur=dur||__dur;var f=document.getElementById('fill');var t=document.getElementById('tlab');if(f&&__dur>0){{f.style.width=Math.min(100,Math.max(0,cur/__dur*100))+'%';}}if(t){{t.textContent=fmt(cur)+' / '+(__dur>0?fmt(__dur):'--:--');}}}}document.getElementById('track').addEventListener('click',function(e){{var r=e.currentTarget.getBoundingClientRect();if(r.width>0&&__dur>0){{ipc('cmd:seekabs:'+Math.round((e.clientX-r.left)/r.width*__dur));}}}});document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
                         esc
                     );
                     ("200 OK", page)
