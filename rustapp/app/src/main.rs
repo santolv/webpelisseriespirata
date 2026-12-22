@@ -934,6 +934,44 @@ impl App {
         self.send(Req::Detail(path.to_string()), "Cargando ficha…");
     }
 
+    fn handle_overlay_cmd(&mut self, cmd: &str) {
+        if self.player_child.is_some() {
+            match cmd {
+                "pause" => {
+                    let target = !self.player_paused;
+                    self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"pause\",{}]}}", target));
+                    self.player_paused = target;
+                }
+                "seek:-10" => self.mpv_cmd("{\"command\":[\"seek\",-10,\"relative\"]}".to_string()),
+                "seek:+10" => self.mpv_cmd("{\"command\":[\"seek\",10,\"relative\"]}".to_string()),
+                "vol:-" => { let v = (self.mpv_volume - 10.0).clamp(0.0, 130.0); self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v)); self.mpv_volume = v; }
+                "vol:+" => { let v = (self.mpv_volume + 10.0).clamp(0.0, 130.0); self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v)); self.mpv_volume = v; }
+                "fullscreen" => { let enter = !self.player_fullscreen; self.set_fullscreen(enter); }
+                "back" => {
+                    self.stop_player();
+                    self.view = if self.last_view == View::Detail { View::Home } else { self.last_view };
+                }
+                _ => {}
+            }
+        } else if self.webview.is_some() {
+            let w = find_webview_widget(self.top_hwnd);
+            match cmd {
+                "pause" => { self.webview_paused = !self.webview_paused; if w != 0 { send_key_to_player(w, 0x20); } }
+                "seek:-10" => { if w != 0 { send_key_to_player(w, 0x25); send_key_to_player(w, 0x25); } self.webview_time_pos = (self.webview_time_pos - 10.0).max(0.0); }
+                "seek:+10" => { if w != 0 { send_key_to_player(w, 0x27); send_key_to_player(w, 0x27); } self.webview_time_pos += 10.0; if self.webview_duration > 0.0 && self.webview_time_pos > self.webview_duration { self.webview_time_pos = self.webview_duration; } }
+                "vol:-" => { if w != 0 { for _ in 0..5 { send_key_to_player(w, 0x28); } } }
+                "vol:+" => { if w != 0 { for _ in 0..5 { send_key_to_player(w, 0x26); } } }
+                "fullscreen" => { let enter = !self.webview_fullscreen; self.set_fullscreen(enter); }
+                "back" => {
+                    self.stop_player();
+                    self.view = if self.last_view == View::Detail { View::Home } else { self.last_view };
+                }
+                _ => {}
+            }
+            log_dbg(&format!("overlay cmd {} widget={}", cmd, w));
+        }
+    }
+
     fn set_fullscreen(&mut self, enter: bool) {
         if self.player_child.is_some() {
             // Pantalla completa REAL del reproductor: la pone mpv sobre su
@@ -1869,6 +1907,8 @@ impl eframe::App for App {
                 self.set_fullscreen(true);
             } else if msg == "fs-exit" && self.webview_fullscreen {
                 self.set_fullscreen(false);
+            } else if msg.starts_with("cmd:") {
+                self.handle_overlay_cmd(&msg[4..]);
             }
         }
         // F11 siempre (via egui si la ventana tiene el foco; si no, poll()
@@ -1961,7 +2001,16 @@ impl eframe::App for App {
         if (self.player_fullscreen && self.player_child.is_some()) || (self.webview_fullscreen && self.webview.is_some()) {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let avail = ui.available_rect_before_wrap();
-                let vh = (avail.height() - 92.0).max(120.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("← Volver").strong().size(15.0).color(WHITE)).fill(egui::Color32::from_black_alpha(140)).corner_radius(egui::CornerRadius::same(20))).clicked() {
+                        self.set_fullscreen(false);
+                    }
+                    if let Some(d) = &self.detail {
+                        ui.label(egui::RichText::new(&d.title).size(16.0).color(MUTED));
+                    }
+                });
+                ui.add_space(6.0);
+                let vh = (avail.height() - 140.0).max(120.0);
                 let (prect, _resp) = ui.allocate_exact_size(egui::vec2(avail.width(), vh), egui::Sense::hover());
                 self.player_rect = Some(prect);
                 self.sync_player_window();
@@ -2850,7 +2899,7 @@ fn start_player_server() -> u16 {
                         .unwrap_or_default();
                     let esc = src.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
                     let page = format!(
-                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}iframe{{width:100%;height:calc(100% - 44px);border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}</style></head><body><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><script>document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}#wrap{{position:relative;width:100%;height:100%}}iframe{{width:100%;height:calc(100% - 44px);border:0;display:block}}iframe:fullscreen{{width:100vw;height:100vh}}#bar{{position:absolute;left:0;right:0;bottom:44px;display:flex;gap:8px;align-items:center;padding:10px 14px;background:linear-gradient(transparent,rgba(0,0,0,.65));opacity:.25;transition:opacity .25s}}#bar:hover{{opacity:1}}#bar button{{background:rgba(20,20,20,.55);color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:20px;padding:6px 12px;cursor:pointer;font-size:14px}}#bar button:hover{{background:rgba(212,0,0,.75)}}</style></head><body><div id=\"wrap\"><iframe src=\"{}\" scrolling=\"no\" referrerpolicy=\"unsafe-url\" allowfullscreen allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\"></iframe><div id=\"bar\"><button onclick=\"ipc('cmd:back')\">←</button><button onclick=\"ipc('cmd:seek:-10')\">-10 s</button><button onclick=\"ipc('cmd:pause')\">▶/⏸</button><button onclick=\"ipc('cmd:seek:+10')\">+10 s</button><button onclick=\"ipc('cmd:vol:-')\">Vol -</button><button onclick=\"ipc('cmd:vol:+')\">Vol +</button><button onclick=\"ipc('cmd:fullscreen')\">Pantalla completa</button></div></div><script>function ipc(m){{try{{window.ipc.postMessage(m);}}catch(e){{}}}}document.addEventListener('fullscreenchange',function(){{try{{window.ipc.postMessage(document.fullscreenElement?'fs-enter':'fs-exit');}}catch(e){{}}}});</script></body></html>",
                         esc
                     );
                     ("200 OK", page)
