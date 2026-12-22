@@ -169,6 +169,7 @@ mod w32 {
         pub fn GetForegroundWindow() -> HWND;
         pub fn IsChild(parent: HWND, child: HWND) -> i32;
         pub fn GetClassNameW(hwnd: HWND, buffer: *mut u16, max_count: i32) -> i32;
+        pub fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
     }
     pub const WS_CHILD: u32 = 0x4000_0000;
     pub const WS_VISIBLE: u32 = 0x1000_0000;
@@ -366,6 +367,7 @@ fn spawn_mpv_ipc(pipe_path: String, cmd_rx: mpsc::Receiver<String>, evt_tx: mpsc
                             "duration" => rest.split(|c: char| c == ',' || c == '}').next().and_then(|t| t.trim().parse::<f64>().ok()).map(|v| ("duration", v)),
                             "pause" => if rest.starts_with("true") { Some(("pause", 1.0)) } else if rest.starts_with("false") { Some(("pause", 0.0)) } else { None },
                             "volume" => rest.split(|c: char| c == ',' || c == '}').next().and_then(|t| t.trim().parse::<f64>().ok()).map(|v| ("volume", v)),
+                            "fullscreen" => if rest.starts_with("true") { Some(("fullscreen", 1.0)) } else if rest.starts_with("false") { Some(("fullscreen", 0.0)) } else { None },
                             _ => None,
                         }
                     } else if line.contains("\"request_id\":1") {
@@ -392,7 +394,7 @@ fn spawn_mpv_ipc(pipe_path: String, cmd_rx: mpsc::Receiver<String>, evt_tx: mpsc
         // time-pos/duration/pause/volume. Sin polls cada 500ms: esas
         // escrituras periodicas acaban bloqueando este hilo y los
         // comandos de la barra nunca llegan a mpv.
-        for (id, prop) in [(1, "time-pos"), (2, "duration"), (3, "pause"), (4, "volume")] {
+        for (id, prop) in [(1, "time-pos"), (2, "duration"), (3, "pause"), (4, "volume"), (5, "fullscreen")] {
             let mut line = format!("{{\"command\":[\"observe_property\",{},\"{}\"]}}", id, prop);
             line.push('\n');
             let _ = file.write_all(line.as_bytes());
@@ -498,20 +500,25 @@ fn key_down(vk: i32) -> bool {
 fn key_down(_vk: i32) -> bool { false }
 
 #[cfg(windows)]
-fn foreground_is_ours(top_hwnd: usize) -> bool {
-    if top_hwnd == 0 {
-        return false;
-    }
+fn foreground_is_ours(top_hwnd: usize, mpv_pid: u32) -> bool {
     unsafe {
         let fg = w32::GetForegroundWindow();
         if fg.is_null() {
             return false;
         }
-        fg as usize == top_hwnd || w32::IsChild(top_hwnd as *mut std::ffi::c_void, fg) != 0
+        if top_hwnd != 0 && (fg as usize == top_hwnd || w32::IsChild(top_hwnd as *mut std::ffi::c_void, fg) != 0) {
+            return true;
+        }
+        if mpv_pid != 0 {
+            let mut pid: u32 = 0;
+            w32::GetWindowThreadProcessId(fg, &mut pid);
+            return pid == mpv_pid;
+        }
+        false
     }
 }
 #[cfg(not(windows))]
-fn foreground_is_ours(_top_hwnd: usize) -> bool { false }
+fn foreground_is_ours(_top_hwnd: usize, _mpv_pid: u32) -> bool { false }
 
 /// Ventana del WebView2 (Chrome_WidgetWin_1) dentro de nuestra ventana top:
 /// destino de las teclas de transporte en la fase WebView (PowVideo).
@@ -898,6 +905,129 @@ impl App {
         self.send(Req::Detail(path.to_string()), "Cargando ficha…");
     }
 
+    fn set_fullscreen(&mut self, enter: bool) {
+        if self.player_child.is_some() {
+            // Pantalla completa REAL del reproductor: la pone mpv sobre su
+            // propia ventana (no la ventana de la app con toda la UI).
+            self.player_fullscreen = enter;
+            self.webview_fullscreen = false;
+            self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"fullscreen\",{}]}}", enter));
+        } else if self.webview.is_some() {
+            self.webview_fullscreen = enter;
+            self.player_fullscreen = false;
+            self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enter));
+        } else {
+            self.player_fullscreen = false;
+            self.webview_fullscreen = false;
+            self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
+    /// Controles del reproductor justo debajo del video (mpv y WebView):
+    /// linea de tiempo + transporte, en el flujo de la ficha.
+    fn player_controls_ui(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        if self.player_child.is_some() || self.webview.is_some() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if self.webview.is_some() {
+                    ui.label(egui::RichText::new(fmt_time(self.webview_drag_pos.unwrap_or(self.webview_time_pos))).color(MUTED2).size(12.5));
+                    let mut tv = self.webview_drag_pos.unwrap_or(self.webview_time_pos);
+                    let wdur = self.webview_duration;
+                    let sresp = ui.add_sized([420.0, 24.0], egui::Slider::new(&mut tv, 0.0..=wdur).show_value(false));
+                    if sresp.dragged() {
+                        self.webview_drag_pos = Some(tv);
+                    }
+                    if sresp.drag_stopped() {
+                        let widget = find_webview_widget(self.top_hwnd);
+                        let steps = (((tv - self.webview_time_pos) / 10.0).round() as i32).clamp(-360, 360);
+                        if widget != 0 {
+                            let vk = if steps >= 0 { 0x27 } else { 0x25 };
+                            for _ in 0..steps.abs() {
+                                send_key_to_player(widget, vk);
+                            }
+                        }
+                        log_dbg(&format!("webview teclas seek abs -> {:.0} (pasos10 {})", tv, steps));
+                        self.webview_time_pos = tv;
+                        self.webview_drag_pos = None;
+                    }
+                    ui.label(egui::RichText::new(if wdur > 0.0 { fmt_time(wdur) } else { "--:--".to_string() }).color(MUTED2).size(12.5));
+                }
+                if self.player_child.is_some() {
+                    ui.label(egui::RichText::new(fmt_time(self.mpv_drag_pos.unwrap_or(self.mpv_time_pos))).color(MUTED2).size(12.5));
+                    let mut tv = self.mpv_drag_pos.unwrap_or(self.mpv_time_pos);
+                    let sresp = ui.add_sized([420.0, 24.0], egui::Slider::new(&mut tv, 0.0..=self.mpv_duration.max(0.0)).show_value(false));
+                    if sresp.dragged() {
+                        self.mpv_drag_pos = Some(tv);
+                    }
+                    if sresp.drag_stopped() {
+                        self.mpv_cmd(format!("{{\"command\":[\"seek\",{},\"absolute\"]}}", tv));
+                        self.mpv_time_pos = tv;
+                        self.mpv_drag_pos = None;
+                    }
+                    ui.label(egui::RichText::new(fmt_time(self.mpv_duration)).color(MUTED2).size(12.5));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if self.player_child.is_some() {
+                    let pause_label = if self.player_paused { "Reanudar" } else { "Pausar" };
+                    if ui.add(pill_btn(pause_label)).clicked() {
+                        let target = !self.player_paused;
+                        self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"pause\",{}]}}", target));
+                        self.player_paused = target;
+                    }
+                    if ui.add(pill_btn("-10 s")).clicked() {
+                        self.mpv_cmd("{\"command\":[\"seek\",-10,\"relative\"]}".to_string());
+                    }
+                    if ui.add(pill_btn("+10 s")).clicked() {
+                        self.mpv_cmd("{\"command\":[\"seek\",10,\"relative\"]}".to_string());
+                    }
+                    if ui.add(pill_btn("Vol -")).clicked() {
+                        let v = (self.mpv_volume - 10.0).clamp(0.0, 130.0);
+                        self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v));
+                        self.mpv_volume = v;
+                    }
+                    if ui.add(pill_btn("Vol +")).clicked() {
+                        let v = (self.mpv_volume + 10.0).clamp(0.0, 130.0);
+                        self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v));
+                        self.mpv_volume = v;
+                    }
+                    let fs_label = if self.player_fullscreen { "Salir de pantalla completa" } else { "Pantalla completa" };
+                    if ui.add(pill_btn(fs_label)).clicked() {
+                        let enter = !self.player_fullscreen;
+                        self.set_fullscreen(enter);
+                    }
+                }
+                if self.webview.is_some() {
+                    let wv_hwnd = find_webview_widget(self.top_hwnd);
+                    let wpause_label = if self.webview_paused { "Reanudar" } else { "Pausar" };
+                    if ui.add(pill_btn(wpause_label)).clicked() {
+                        self.webview_paused = !self.webview_paused;
+                        if wv_hwnd != 0 { send_key_to_player(wv_hwnd, 0x20); }
+                        log_dbg(&format!("webview tecla PAUSAR widget={}", wv_hwnd));
+                    }
+                    if ui.add(pill_btn("-10 s")).clicked() {
+                        if wv_hwnd != 0 { send_key_to_player(wv_hwnd, 0x25); send_key_to_player(wv_hwnd, 0x25); }
+                        self.webview_time_pos = (self.webview_time_pos - 10.0).max(0.0);
+                        log_dbg(&format!("webview tecla -10 widget={}", wv_hwnd));
+                    }
+                    if ui.add(pill_btn("+10 s")).clicked() {
+                        if wv_hwnd != 0 { send_key_to_player(wv_hwnd, 0x27); send_key_to_player(wv_hwnd, 0x27); }
+                        self.webview_time_pos += 10.0;
+                        if self.webview_duration > 0.0 && self.webview_time_pos > self.webview_duration { self.webview_time_pos = self.webview_duration; }
+                        log_dbg(&format!("webview tecla +10 widget={}", wv_hwnd));
+                    }
+                    let fs_label = if self.webview_fullscreen { "Salir de pantalla completa" } else { "Pantalla completa" };
+                    if ui.add(pill_btn(fs_label)).clicked() {
+                        let enter = !self.webview_fullscreen;
+                        self.set_fullscreen(enter);
+                    }
+                    ui.label(egui::RichText::new("F11 = pantalla completa · Tras el captcha, el directo pasa a mpv con estos controles").color(MUTED).small());
+                }
+            });
+            ui.add_space(6.0);
+        }
+    }
+
     fn poll(&mut self) {
         // F11/ESC por estado de tecla (GetAsyncKeyState): funciona aunque el
         // foco este en la ventana hija de mpv o en el WebView2, donde egui
@@ -909,15 +1039,14 @@ impl App {
             let esc_edge = esc_now && !self.prev_esc;
             self.prev_f11 = f11_now;
             self.prev_esc = esc_now;
-            if (f11_edge || esc_edge) && foreground_is_ours(self.top_hwnd) {
+            let mpv_pid = self.player_child.as_ref().map(|c| c.id()).unwrap_or(0);
+            if (f11_edge || esc_edge) && foreground_is_ours(self.top_hwnd, mpv_pid) {
                 let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
                 if now_ms - self.last_fs_toggle_ms > 800 {
                     self.last_fs_toggle_ms = now_ms;
                     let any_fs = self.player_fullscreen || self.webview_fullscreen;
                     let enter = f11_edge && !any_fs;
-                    self.player_fullscreen = enter && self.player_child.is_some();
-                    self.webview_fullscreen = enter && !self.player_fullscreen && self.webview.is_some();
-                    self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enter && (self.player_fullscreen || self.webview_fullscreen)));
+                    self.set_fullscreen(enter);
                     log_dbg(&format!("fullscreen por teclado (poll) -> enter={}", enter));
                 }
             }
@@ -978,6 +1107,7 @@ impl App {
                 "duration" => self.mpv_duration = val,
                 "pause" => self.player_paused = val > 0.5,
                 "volume" => self.mpv_volume = val,
+                "fullscreen" => self.player_fullscreen = val > 0.5,
                 _ => {}
             }
         }
@@ -1283,6 +1413,14 @@ impl App {
     }
     fn mpv_cmd(&self, json: String) {
         log_dbg(&format!("mpv_cmd {}", &json[..json.len().min(90)]));
+        if self.player_fullscreen {
+            // Pantalla completa real de mpv: IPC directo (sin teclas a la
+            // ventana hija, que ya no esta dentro de nuestro contenedor).
+            if let Some(tx) = &self.player_cmd_tx {
+                let _ = tx.send(json);
+            }
+            return;
+        }
         // Teclas directas a la ventana hija de mpv (PostMessage nunca bloquea):
         // ESPACIO pausa, LEFT/RIGHT seek 5s, UP/DOWN volumen ±2. El IPC puede
         // quedar bloqueado en escrituras (pipe modo mensaje); las teclas no.
@@ -1521,14 +1659,7 @@ impl App {
     fn sync_player_window(&mut self) {
         #[cfg(windows)]
         if self.player_hwnd != 0 {
-            if let Some(r0) = self.player_rect {
-                // No tapar la barra inferior de controles (panel inferior fijo).
-                let bl = self.screen_rect.height() - 58.0;
-                let r = if r0.bottom() > bl && bl > r0.top() + 10.0 {
-                    egui::Rect::from_min_max(r0.min, egui::pos2(r0.max.x, bl))
-                } else {
-                    r0
-                };
+            if let Some(r) = self.player_rect {
                 if r.bottom() < 10.0 || r.top() > self.screen_rect.height() - 10.0 {
                     unsafe {
                         w32::ShowWindow(self.player_hwnd as *mut std::ffi::c_void, 0);
@@ -1696,11 +1827,9 @@ impl eframe::App for App {
         self.screen_rect = ctx.screen_rect();
         while let Ok(msg) = self.ipc_rx.try_recv() {
             if msg == "fs-enter" && !self.webview_fullscreen {
-                self.webview_fullscreen = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                self.set_fullscreen(true);
             } else if msg == "fs-exit" && self.webview_fullscreen {
-                self.webview_fullscreen = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                self.set_fullscreen(false);
             }
         }
         // F11 siempre (via egui si la ventana tiene el foco; si no, poll()
@@ -1714,9 +1843,7 @@ impl eframe::App for App {
                     self.last_fs_toggle_ms = now_ms;
                     let any_fs = self.player_fullscreen || self.webview_fullscreen;
                     let enter = f11 && !any_fs && (self.player_child.is_some() || self.webview.is_some());
-                    self.player_fullscreen = enter && self.player_child.is_some();
-                    self.webview_fullscreen = enter && !self.player_fullscreen && self.webview.is_some();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enter && (self.player_fullscreen || self.webview_fullscreen)));
+                    self.set_fullscreen(enter);
                     if f11 || any_fs {
                         log_dbg(&format!("fullscreen por teclado -> enter={}", enter));
                     }
@@ -1799,111 +1926,6 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new(&self.status_msg).color(color).small());
             }
         });
-
-        // Controles propios siempre visibles (panel inferior fijo): el OSC de
-        // mpv no se dispara de forma fiable al ir incrustado con --wid.
-        if self.player_child.is_some() || self.webview.is_some() {
-            egui::TopBottomPanel::bottom("player_controls")
-                .frame(egui::Frame::default().fill(SURFACE).inner_margin(egui::Margin::symmetric(8, 6)))
-                .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if self.webview.is_some() {
-                            ui.label(egui::RichText::new(fmt_time(self.webview_drag_pos.unwrap_or(self.webview_time_pos))).color(MUTED2).size(12.5));
-                            let mut tv = self.webview_drag_pos.unwrap_or(self.webview_time_pos);
-                            let wdur = self.webview_duration;
-                            let sresp = ui.add_sized([420.0, 24.0], egui::Slider::new(&mut tv, 0.0..=wdur).show_value(false));
-                            if sresp.dragged() {
-                                self.webview_drag_pos = Some(tv);
-                            }
-                            if sresp.drag_stopped() {
-                                let widget = find_webview_widget(self.top_hwnd);
-                                let steps = (((tv - self.webview_time_pos) / 10.0).round() as i32).clamp(-360, 360);
-                                if widget != 0 {
-                                    let vk = if steps >= 0 { 0x27 } else { 0x25 };
-                                    for _ in 0..steps.abs() {
-                                        send_key_to_player(widget, vk);
-                                    }
-                                }
-                                log_dbg(&format!("webview teclas seek abs -> {:.0} (pasos10 {})", tv, steps));
-                                self.webview_time_pos = tv;
-                                self.webview_drag_pos = None;
-                            }
-                            ui.label(egui::RichText::new(if wdur > 0.0 { fmt_time(wdur) } else { "--:--".to_string() }).color(MUTED2).size(12.5));
-                        }
-                        if self.player_child.is_some() {
-                            ui.label(egui::RichText::new(fmt_time(self.mpv_drag_pos.unwrap_or(self.mpv_time_pos))).color(MUTED2).size(12.5));
-                            let mut tv = self.mpv_drag_pos.unwrap_or(self.mpv_time_pos);
-                            let sresp = ui.add_sized([420.0, 24.0], egui::Slider::new(&mut tv, 0.0..=self.mpv_duration.max(0.0)).show_value(false));
-                            if sresp.dragged() {
-                                self.mpv_drag_pos = Some(tv);
-                            }
-                            if sresp.drag_stopped() {
-                                self.mpv_cmd(format!("{{\"command\":[\"seek\",{},\"absolute\"]}}", tv));
-                                self.mpv_time_pos = tv;
-                                self.mpv_drag_pos = None;
-                            }
-                            ui.label(egui::RichText::new(fmt_time(self.mpv_duration)).color(MUTED2).size(12.5));
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if self.player_child.is_some() {
-                            let pause_label = if self.player_paused { "Reanudar" } else { "Pausar" };
-                            if ui.add(pill_btn(pause_label)).clicked() {
-                                let target = !self.player_paused;
-                                self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"pause\",{}]}}", target));
-                                self.player_paused = target;
-                            }
-                            if ui.add(pill_btn("-10 s")).clicked() {
-                                self.mpv_cmd("{\"command\":[\"seek\",-10,\"relative\"]}".to_string());
-                            }
-                            if ui.add(pill_btn("+10 s")).clicked() {
-                                self.mpv_cmd("{\"command\":[\"seek\",10,\"relative\"]}".to_string());
-                            }
-                            if ui.add(pill_btn("Vol -")).clicked() {
-                                let v = (self.mpv_volume - 10.0).clamp(0.0, 130.0);
-                                self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v));
-                                self.mpv_volume = v;
-                            }
-                            if ui.add(pill_btn("Vol +")).clicked() {
-                                let v = (self.mpv_volume + 10.0).clamp(0.0, 130.0);
-                                self.mpv_cmd(format!("{{\"command\":[\"set_property\",\"volume\",{}]}}", v));
-                                self.mpv_volume = v;
-                            }
-                            let fs_label = if self.player_fullscreen { "Salir de pantalla completa" } else { "Pantalla completa" };
-                            if ui.add(pill_btn(fs_label)).clicked() {
-                                self.player_fullscreen = !self.player_fullscreen;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.player_fullscreen));
-                            }
-                        }
-                        if self.webview.is_some() {
-                            let wv_hwnd = find_webview_widget(self.top_hwnd);
-                            let wpause_label = if self.webview_paused { "Reanudar" } else { "Pausar" };
-                            if ui.add(pill_btn(wpause_label)).clicked() {
-                                self.webview_paused = !self.webview_paused;
-                                if wv_hwnd != 0 { send_key_to_player(wv_hwnd, 0x20); }
-                                log_dbg(&format!("webview tecla PAUSAR widget={}", wv_hwnd));
-                            }
-                            if ui.add(pill_btn("-10 s")).clicked() {
-                                if wv_hwnd != 0 { send_key_to_player(wv_hwnd, 0x25); send_key_to_player(wv_hwnd, 0x25); }
-                                self.webview_time_pos = (self.webview_time_pos - 10.0).max(0.0);
-                                log_dbg(&format!("webview tecla -10 widget={}", wv_hwnd));
-                            }
-                            if ui.add(pill_btn("+10 s")).clicked() {
-                                if wv_hwnd != 0 { send_key_to_player(wv_hwnd, 0x27); send_key_to_player(wv_hwnd, 0x27); }
-                                self.webview_time_pos += 10.0;
-                                if self.webview_duration > 0.0 && self.webview_time_pos > self.webview_duration { self.webview_time_pos = self.webview_duration; }
-                                log_dbg(&format!("webview tecla +10 widget={}", wv_hwnd));
-                            }
-                            let fs_label = if self.webview_fullscreen { "Salir de pantalla completa" } else { "Pantalla completa" };
-                            if ui.add(pill_btn(fs_label)).clicked() {
-                                self.webview_fullscreen = !self.webview_fullscreen;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.webview_fullscreen));
-                            }
-                            ui.label(egui::RichText::new("F11 = pantalla completa · Tras el captcha, el directo pasa a mpv con estos controles").color(MUTED).small());
-                        }
-                    });
-                });
-        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2165,7 +2187,8 @@ impl App {
                 self.sync_player_window();
                 self.sync_webview_bounds();
             });
-            // Controles de mpv: panel inferior fijo en update() (siempre visible).
+            // Controles justo debajo del reproductor (ambos proveedores).
+            self.player_controls_ui(ui, ctx);
             ui.add_space(10.0);
         } else {
             self.player_rect = None;
